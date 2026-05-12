@@ -1,0 +1,207 @@
+"""Translation backends: vLLM (offline) and OpenAI-compatible HTTP.
+
+Both backends expose the same minimal interface ``translate(prompts) -> list[str]``,
+captured by the :class:`Translator` Protocol below. There is no abstract base
+class — duck typing keeps the surface tiny and lets users plug in their own
+translator without subclassing anything.
+
+Custom translators are loaded from the CLI via ``--translator pkg.mod:Name``
+which calls :func:`load_translator_from_spec`.
+"""
+
+from __future__ import annotations
+
+import importlib
+import logging
+import os
+import random
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Protocol, runtime_checkable
+
+logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class Translator(Protocol):
+    """Public extension point: any object with this method works as a translator.
+
+    Implementations must:
+
+    - Accept a list of prompt strings (the rendered user message for each row).
+    - Return a list of translation strings of the same length and order.
+
+    System prompts, sampling parameters, parallelism, etc. are the
+    implementation's concern. ``bouquet-eval`` only ever calls ``translate``.
+    """
+
+    def translate(self, prompts: list[str]) -> list[str]:  # pragma: no cover - protocol
+        ...
+
+
+def _import_attr(spec: str) -> Any:
+    """Import ``package.module:Name`` and return the named attribute (uncalled)."""
+    if ":" not in spec:
+        raise ValueError(f"Spec must be 'package.module:Name', got {spec!r}.")
+    module_path, name = spec.split(":", 1)
+    return getattr(importlib.import_module(module_path), name)
+
+
+def load_translator_from_spec(spec: str, kwargs: dict[str, Any] | None = None) -> Translator:
+    """Import ``pkg.module:Name`` and call it with ``**kwargs``.
+
+    The named attribute may be a class or any callable; it must return an object
+    that satisfies the :class:`Translator` Protocol. Raises ``ValueError`` if the
+    spec is malformed and the standard ``ImportError`` / ``AttributeError`` if
+    the module or attribute can't be found.
+    """
+    factory = _import_attr(spec)
+    obj = factory(**(kwargs or {}))
+    if not hasattr(obj, "translate"):
+        raise TypeError(f"Object returned by {spec!r} has no .translate(prompts) method.")
+    return obj
+
+
+class VllmChatTranslator:
+    """Single-node, in-process vLLM chat translator (greedy by default)."""
+
+    def __init__(
+        self,
+        model: str,
+        tokenizer: str | None = None,
+        tensor_parallel_size: int = 1,
+        dtype: str = "bfloat16",
+        max_model_len: int | None = None,
+        gpu_memory_utilization: float = 0.9,
+        max_tokens: int = 1024,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: int = 0,
+        system_prompt: str = "",
+        n_retries: int = 3,
+        initial_backoff: float = 10.0,
+        extra_llm_args: dict | None = None,
+    ) -> None:
+        from vllm import LLM, SamplingParams  # heavy import, lazy
+
+        self._SamplingParams = SamplingParams
+        self.system_prompt = system_prompt
+        if dtype not in {"auto", "half", "float16", "bfloat16", "float", "float32"}:
+            dtype = "auto"
+        kwargs: dict[str, Any] = dict(
+            tokenizer=tokenizer,
+            tensor_parallel_size=tensor_parallel_size,
+            dtype=dtype,
+            max_model_len=max_model_len,
+            gpu_memory_utilization=gpu_memory_utilization,
+            trust_remote_code=True,
+        )
+        if extra_llm_args:
+            kwargs.update(extra_llm_args)
+
+        # Retry init to mitigate transient triton/HF-cache races.
+        for attempt in range(n_retries + 1):
+            try:
+                self.llm = LLM(model=model, **kwargs)
+                break
+            except (OSError, FileNotFoundError, RuntimeError) as e:
+                msg = str(e)
+                transient = (
+                    "Stale file handle" in msg
+                    or "triton_cache" in msg
+                    or "Engine core initialization failed" in msg
+                )
+                if attempt >= n_retries or not transient:
+                    raise
+                logger.warning(
+                    "vLLM init failed (attempt %d/%d), retrying: %s",
+                    attempt + 1,
+                    n_retries,
+                    msg[:300],
+                )
+                time.sleep(initial_backoff * (0.5 + random.random()) * 2 ** (1 + attempt))
+
+        self.sampling_params = SamplingParams(
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            seed=seed,
+        )
+
+    def translate(self, prompts: list[str]) -> list[str]:
+        conversations = []
+        for p in prompts:
+            msgs: list[dict] = []
+            if self.system_prompt:
+                msgs.append({"role": "system", "content": self.system_prompt})
+            msgs.append({"role": "user", "content": p})
+            conversations.append(msgs)
+        outputs = self.llm.chat(conversations, sampling_params=self.sampling_params, use_tqdm=False)
+        return [o.outputs[0].text.strip() for o in outputs]
+
+
+class OpenAIChatTranslator:
+    """Translates via any OpenAI-compatible /v1/chat/completions endpoint."""
+
+    def __init__(
+        self,
+        model: str,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        api_key_env: str = "OPENAI_API_KEY",
+        max_tokens: int = 1024,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: int = 0,
+        system_prompt: str = "",
+        concurrency: int = 16,
+        max_retries: int = 5,
+        timeout: float = 120.0,
+    ) -> None:
+        from openai import OpenAI  # lazy import
+
+        if api_key is None:
+            api_key = os.environ.get(api_key_env, "EMPTY")
+        self.client = OpenAI(
+            base_url=base_url, api_key=api_key, timeout=timeout, max_retries=max_retries
+        )
+        self.model = model
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.top_p = top_p
+        self.seed = seed
+        self.system_prompt = system_prompt
+        self.concurrency = concurrency
+
+    def _one(self, prompt: str) -> str:
+        msgs: list[dict] = []
+        if self.system_prompt:
+            msgs.append({"role": "system", "content": self.system_prompt})
+        msgs.append({"role": "user", "content": prompt})
+        resp = self.client.chat.completions.create(
+            model=self.model,
+            messages=msgs,
+            max_tokens=self.max_tokens,
+            temperature=self.temperature,
+            top_p=self.top_p,
+            seed=self.seed,
+        )
+        return (resp.choices[0].message.content or "").strip()
+
+    def translate(self, prompts: list[str]) -> list[str]:
+        out: list[str | None] = [None] * len(prompts)
+        with ThreadPoolExecutor(max_workers=max(1, self.concurrency)) as pool:
+            futures = {pool.submit(self._one, p): i for i, p in enumerate(prompts)}
+            for fut in as_completed(futures):
+                i = futures[fut]
+                out[i] = fut.result()
+        return [o or "" for o in out]
+
+
+def make_translator(backend: str, system_prompt: str = "", **kwargs) -> Any:
+    """Construct a translator by backend name."""
+    if backend == "vllm":
+        return VllmChatTranslator(system_prompt=system_prompt, **kwargs)
+    if backend == "openai":
+        return OpenAIChatTranslator(system_prompt=system_prompt, **kwargs)
+    raise ValueError(f"Unknown backend {backend!r}; expected 'vllm' or 'openai'.")

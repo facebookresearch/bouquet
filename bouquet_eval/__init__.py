@@ -1,0 +1,27 @@
+"""bouquet-eval: minimal BOUQuET MT benchmark runner.
+
+Public API for programmatic use:
+
+- :class:`Translator` -- the Protocol any translator implementation must satisfy.
+- :data:`PromptFn` -- the ``(src_lang, tgt_lang, src_text) -> str`` callable type.
+- :func:`run_translation` -- drive a Translator over a set of directions and
+  write per-direction JSONL files (atomic, resumable). Mirrors what the CLI does.
+- :func:`load_translator_from_spec`, :func:`load_prompt_fn_from_spec` --
+  resolve ``package.module:Name`` strings to concrete objects, used by the CLI's
+  ``--translator`` and ``--prompt-fn`` flags.
+"""
+
+from bouquet_eval.prompt import PromptFn, load_prompt_fn_from_spec
+from bouquet_eval.runner import run_translation
+from bouquet_eval.translate import Translator, load_translator_from_spec
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "PromptFn",
+    "Translator",
+    "load_prompt_fn_from_spec",
+    "load_translator_from_spec",
+    "run_translation",
+    "__version__",
+]
