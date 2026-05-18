@@ -247,3 +247,56 @@ def test_score_skips_directions_already_scored(_scoring_workspace, caplog):
             "--metrics", "chrf", "--shard", "0/1",
         ])
     assert rc_again == 0
+
+# --------------------- regression: run + --shard ---------------------------- #
+
+
+class _EchoTranslator:
+    """Returns the trailing line of each prompt (after the last blank line)."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def translate(self, prompts):
+        return [p.split("\n\n", 1)[-1] for p in prompts]
+
+
+@pytest.mark.slow  # downloads BOUQuET on first use of the cache
+def test_run_with_shard_scores_exactly_its_shard(tmp_path):
+    """Regression: `run --shard I/N` must score every direction it translated.
+
+    Previously _do_score re-applied --shard on top of the already-sharded list
+    it received from _do_translate, scoring only 1/N**2 of the catalog instead
+    of 1/N. We verify that the number of .scored.parquet files equals the
+    number of .jsonl files this shard produced.
+    """
+    out = tmp_path / "shard-run"
+    from unittest.mock import patch as _patch
+
+    from bouquet_eval.cli import main
+
+    with _patch(
+        "bouquet_eval.translate.make_translator",
+        lambda *a, **kw: _EchoTranslator(),
+    ):
+        rc = main([
+            "run",
+            "--backend", "vllm", "--model", "fake",
+            "--all",
+            "--shard", "2/4",
+            "--limit", "1",   # tiny: keep CI fast; one sentence per direction
+            "--metrics", "chrf",  # CPU-only
+            "--output-dir", str(out),
+        ])
+    assert rc == 0
+
+    jsonl = sorted(f.stem for f in out.glob("*.jsonl"))
+    scored = sorted(
+        f.name[: -len(".scored.parquet")] for f in out.glob("*.scored.parquet")
+    )
+    # Exactly one .scored.parquet for every translated direction. Pre-fix this
+    # would be ~len(jsonl) / 4, not equal.
+    assert jsonl == scored, (
+        f"shard scored {len(scored)} of {len(jsonl)} translated directions; "
+        f"missing={sorted(set(jsonl) - set(scored))[:5]}..."
+    )

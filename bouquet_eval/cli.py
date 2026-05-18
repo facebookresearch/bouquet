@@ -507,9 +507,9 @@ def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
 
     if directions is None:
         directions = _resolve_directions_for_score(args, output_dir)
-    else:
-        # Called from `run`: apply shard if set, since translate already filtered.
-        directions = _apply_shard(directions, getattr(args, "shard", None))
+    # else: directions were passed in by `run`, which already applied --shard via
+    # _do_translate. Re-sharding here would double-filter and score only 1/N^2
+    # of the catalog (see test_run_with_shard_scores_exactly_its_shard).
 
     required_cols: set[str] = set()
     for m in metrics:
