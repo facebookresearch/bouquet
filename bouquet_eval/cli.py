@@ -93,6 +93,12 @@ def _add_translate_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-model-len", type=int, default=None)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     p.add_argument("--tokenizer", default=None)
+    p.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="vLLM: disable prefix caching, CUDA graphs, chunked prefill and "
+        "the custom NCCL all-reduce for tighter run-to-run reproducibility (slower).",
+    )
     # openai-specific
     p.add_argument("--base-url", default=None)
     p.add_argument("--api-key-env", default="OPENAI_API_KEY")
@@ -203,6 +209,7 @@ def _build_translator(args):
             dtype=args.dtype,
             max_model_len=args.max_model_len,
             gpu_memory_utilization=args.gpu_memory_utilization,
+            deterministic=args.deterministic,
             **common,
         )
     return make_translator(
@@ -425,6 +432,14 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO if args.verbose else logging.WARNING,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # Defensive: seed Python/numpy/torch RNGs at process start so any custom
+    # translator or prompt-fn that touches randomness inherits a stable seed.
+    # vLLM is additionally seeded via its own LLM/SamplingParams.seed below.
+    seed = getattr(args, "seed", None)
+    if seed is not None:
+        from bouquet_eval.translate import seed_everything
+
+        seed_everything(int(seed))
     if args.cmd == "translate":
         _do_translate(args)
     elif args.cmd == "score":

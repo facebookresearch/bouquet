@@ -22,6 +22,29 @@ from typing import Any, Protocol, runtime_checkable
 logger = logging.getLogger(__name__)
 
 
+def seed_everything(seed: int) -> None:
+    """Best-effort: seed Python / numpy / torch RNGs and ``PYTHONHASHSEED``."""
+    random.seed(seed)
+    os.environ.setdefault("PYTHONHASHSEED", str(seed))
+    try:
+        import numpy as np
+
+        np.random.seed(seed)
+    except ImportError:
+        pass
+    try:
+        import torch
+
+        # CPU-only seeding. Do NOT call torch.cuda.* here: any CUDA call in
+        # the parent process initializes the CUDA context and then vLLM's
+        # forked EngineCore subprocess crashes with "Cannot re-initialize
+        # CUDA in forked subprocess". vLLM seeds its GPU workers itself via
+        # LLM(seed=...) and SamplingParams(seed=...).
+        torch.manual_seed(seed)
+    except ImportError:
+        pass
+
+
 @runtime_checkable
 class Translator(Protocol):
     """Public extension point: any object with this method works as a translator.
@@ -63,7 +86,15 @@ def load_translator_from_spec(spec: str, kwargs: dict[str, Any] | None = None) -
 
 
 class VllmChatTranslator:
-    """Single-node, in-process vLLM chat translator (greedy by default)."""
+    """Single-node, in-process vLLM chat translator (greedy by default).
+
+    Determinism: we always forward ``seed`` to ``LLM(...)`` (not only to
+    ``SamplingParams``) and call :func:`seed_everything`. With
+    ``deterministic=True`` we additionally turn off prefix caching, CUDA
+    graphs, chunked prefill and the custom NCCL all-reduce — see the
+    deterministic block below for the rationale per flag. Override or
+    extend any of these via ``extra_llm_args``.
+    """
 
     def __init__(
         self,
@@ -80,9 +111,14 @@ class VllmChatTranslator:
         system_prompt: str = "",
         n_retries: int = 3,
         initial_backoff: float = 10.0,
+        deterministic: bool = False,
         extra_llm_args: dict | None = None,
     ) -> None:
         from vllm import LLM, SamplingParams  # heavy import, lazy
+
+        # Seed Python/numpy/torch up-front, before vLLM does any kernel
+        # compilation / weight initialization that might consume RNG state.
+        seed_everything(seed)
 
         self._SamplingParams = SamplingParams
         self.system_prompt = system_prompt
@@ -95,7 +131,23 @@ class VllmChatTranslator:
             max_model_len=max_model_len,
             gpu_memory_utilization=gpu_memory_utilization,
             trust_remote_code=True,
+            # Forward the seed to the engine itself (lm-eval does the same in
+            # lm_eval/models/vllm_causallms.py). SamplingParams.seed alone does
+            # not cover engine-level RNG.
+            seed=int(seed),
         )
+        if deterministic:
+            # Trade throughput for run-to-run reproducibility under greedy
+            # decoding. (``disable_async_output_proc`` was a V0-only flag and
+            # is rejected by EngineArgs in the V1 engine used in vLLM 0.20.x.)
+            kwargs.setdefault(
+                "enable_prefix_caching", False
+            )  # cached vs recomputed prefix attention
+            kwargs.setdefault("enforce_eager", True)  # skip CUDA-graph capture/replay
+            kwargs.setdefault("enable_chunked_prefill", False)  # fixed attention reduction order
+            kwargs.setdefault(
+                "disable_custom_all_reduce", True
+            )  # TP>1: deterministic NCCL all-reduce
         if extra_llm_args:
             kwargs.update(extra_llm_args)
 

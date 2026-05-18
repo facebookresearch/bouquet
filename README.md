@@ -102,7 +102,7 @@ Useful flags:
 - `--limit N`: take only the first N sentences per direction (handy for smoke tests).
 - `--system-prompt "..."`: prepend a system message; default is empty.
 - `--temperature 0 --seed 0`: greedy by default, for reproducibility.
-- vLLM: `--tensor-parallel-size`, `--dtype`, `--max-model-len`, `--gpu-memory-utilization`.
+- vLLM: `--tensor-parallel-size`, `--dtype`, `--max-model-len`, `--gpu-memory-utilization`, `--deterministic` (turns off some vLLM optimisations for tighter run-to-run reproducibility, at the cost of throughput).
 - OpenAI: `--base-url`, `--api-key-env`, `--concurrency` (parallel HTTP requests).
 - MetricX: `--metricx-model`, `--metricx-device`, `--metricx-qe`.
 
