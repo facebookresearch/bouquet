@@ -6,7 +6,7 @@ budget. Uses bucketed batching: prompts are sorted by length and packed so
 that ``batch_size * max_seq_len <= max_batch_tokens``, which minimizes
 padding waste and avoids OOM with variable-length sequences.
 
-By default uses ``google/metricx-24-hybrid-large-v2p6``. The model emits the
+By default uses ``google/metricx-24-hybrid-xl-v2p6-bfloat16``. The model emits the
 quality score as the logit at vocab id 250089 of the first decoded token,
 clamped to [0, 25] (lower is better).
 """
@@ -76,7 +76,8 @@ def _build_prompts(
 
 @dataclass
 class MetricXConfig:
-    model_name: str = "google/metricx-24-hybrid-large-v2p6"
+    model_name: str = "google/metricx-24-hybrid-xl-v2p6"
+    #  "google/metricx-24-hybrid-large-v2p6"is faster, but we go for full reproducibility
     tokenizer_name: Optional[str] = "google/mt5-xl"
     qe: Optional[bool] = None  # None => auto from model name; True => QE-only
     style23: Optional[bool] = None

@@ -31,6 +31,7 @@ TOWER_STYLE_LONG_TEMPLATE = (
     "\n{src_name}: {src_text}"
     "\n{tgt_name}:"
 )
+USER_TEMPLATE = TOWER_STYLE_LONG_TEMPLATE
 
 
 DEFAULT_SYSTEM_PROMPT = ""
@@ -43,7 +44,7 @@ def lang_name(code: str) -> str:
 
 def build_prompt(src_lang: str, tgt_lang: str, src_text: str) -> str:
     """Render the default zero-shot user message for one example."""
-    return TOWER_STYLE_LONG_TEMPLATE.format(
+    return USER_TEMPLATE.format(
         src_name=lang_name(src_lang),
         tgt_name=lang_name(tgt_lang),
         src_text=src_text,

@@ -24,39 +24,69 @@ logger = logging.getLogger("bouquet_eval")
 
 # ---------------------------- arg parsing --------------------------------- #
 
+
 def _add_direction_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--src-lang", action="append", default=None,
-                   help="Source language code (BOUQuET ISO_Script, e.g. eng_Latn). Repeatable.")
-    p.add_argument("--tgt-lang", action="append", default=None,
-                   help="Target language code. Repeatable.")
-    p.add_argument("--directions", default=None,
-                   help="Comma-separated explicit list of src-tgt pairs, e.g. eng_Latn-fra_Latn,eng_Latn-deu_Latn.")
-    p.add_argument("--all", action="store_true",
-                   help="Run every direction available in the dataset (~1062).")
+    p.add_argument(
+        "--src-lang",
+        action="append",
+        default=None,
+        help="Source language code (BOUQuET ISO_Script, e.g. eng_Latn). Repeatable.",
+    )
+    p.add_argument(
+        "--tgt-lang", action="append", default=None, help="Target language code. Repeatable."
+    )
+    p.add_argument(
+        "--directions",
+        default=None,
+        help="Comma-separated explicit list of src-tgt pairs, e.g. eng_Latn-fra_Latn,eng_Latn-deu_Latn.",
+    )
+    p.add_argument(
+        "--all", action="store_true", help="Run every direction available in the dataset (~1062)."
+    )
 
 
 def _add_translate_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--backend", choices=["vllm", "openai"], default=None,
-                   help="Built-in backend. Required unless --translator is given.")
-    p.add_argument("--model", default=None,
-                   help="Model name (HF repo for vllm, model id for openai). Required unless --translator is given.")
-    p.add_argument("--translator", default=None,
-                   help="Custom translator spec 'package.module:Name'. Overrides --backend.")
-    p.add_argument("--translator-kwargs", default=None,
-                   help="JSON dict of kwargs passed to the custom translator factory.")
-    p.add_argument("--prompt-fn", default=None,
-                   help="Custom prompt-function spec 'package.module:Name'. "
-                        "Overrides the default zero-shot prompt builder.")
-    p.add_argument("--prompt-kwargs", default=None,
-                   help="JSON dict of kwargs passed to the custom prompt-fn factory "
-                        "(if the named attribute is a factory rather than a plain function).")
+    p.add_argument(
+        "--backend",
+        choices=["vllm", "openai"],
+        default=None,
+        help="Built-in backend. Required unless --translator is given.",
+    )
+    p.add_argument(
+        "--model",
+        default=None,
+        help="Model name (HF repo for vllm, model id for openai). Required unless --translator is given.",
+    )
+    p.add_argument(
+        "--translator",
+        default=None,
+        help="Custom translator spec 'package.module:Name'. Overrides --backend.",
+    )
+    p.add_argument(
+        "--translator-kwargs",
+        default=None,
+        help="JSON dict of kwargs passed to the custom translator factory.",
+    )
+    p.add_argument(
+        "--prompt-fn",
+        default=None,
+        help="Custom prompt-function spec 'package.module:Name'. "
+        "Overrides the default zero-shot prompt builder.",
+    )
+    p.add_argument(
+        "--prompt-kwargs",
+        default=None,
+        help="JSON dict of kwargs passed to the custom prompt-fn factory "
+        "(if the named attribute is a factory rather than a plain function).",
+    )
     p.add_argument("--system-prompt", default="", help="Optional system prompt.")
     p.add_argument("--max-tokens", type=int, default=1024)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--top-p", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--limit", type=int, default=None,
-                   help="Max sentences per direction (default: all 854).")
+    p.add_argument(
+        "--limit", type=int, default=None, help="Max sentences per direction (default: all 854)."
+    )
     # vllm-specific
     p.add_argument("--tensor-parallel-size", type=int, default=1)
     p.add_argument("--dtype", default="bfloat16")
@@ -70,17 +100,20 @@ def _add_translate_args(p: argparse.ArgumentParser) -> None:
 
 
 def _add_score_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--metrics", default="chrf,metricx,glotlid",
-                   help="Comma-separated subset of {chrf,metricx,glotlid}.")
-    p.add_argument("--metricx-model", default="google/metricx-24-hybrid-large-v2p6")
+    p.add_argument(
+        "--metrics",
+        default="chrf,metricx,glotlid",
+        help="Comma-separated subset of {chrf,metricx,glotlid}.",
+    )
+    p.add_argument("--metricx-model", default="google/metricx-24-hybrid-xl-v2p6")
     p.add_argument("--metricx-device", default="cuda")
-    p.add_argument("--metricx-qe", action="store_true",
-                   help="Use QE mode (no references).")
+    p.add_argument("--metricx-qe", action="store_true", help="Use QE mode (no references).")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="bouquet-eval",
-                                description="Reproduce BOUQuET MT benchmark numbers.")
+    p = argparse.ArgumentParser(
+        prog="bouquet-eval", description="Reproduce BOUQuET MT benchmark numbers."
+    )
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -103,6 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 # ---------------------------- helpers ------------------------------------- #
+
 
 def _resolve_directions(args) -> list[tuple[str, str]]:
     from bouquet_eval.data import select_directions
@@ -259,6 +293,7 @@ def _write_manifest(args, output_dir: Path, directions: list[tuple[str, str]]) -
 
 # ---------------------------- subcommands --------------------------------- #
 
+
 def _do_translate(args) -> list[tuple[str, str]]:
     from bouquet_eval.io import direction_path, is_complete
     from bouquet_eval.runner import run_translation
@@ -268,10 +303,7 @@ def _do_translate(args) -> list[tuple[str, str]]:
     directions = _resolve_directions(args)
     logger.info("Resolved %d direction(s).", len(directions))
 
-    todo = [
-        (s, t) for s, t in directions
-        if not is_complete(direction_path(output_dir, s, t))
-    ]
+    todo = [(s, t) for s, t in directions if not is_complete(direction_path(output_dir, s, t))]
     if not todo:
         logger.info("All directions already complete.")
         return directions
@@ -325,8 +357,12 @@ def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
         raise SystemExit("No rows to score.")
 
     df = pd.DataFrame(all_rows)
-    logger.info("Scoring %d rows across %d directions with metrics=%s",
-                len(df), df.groupby(["src_lang", "tgt_lang"]).ngroups, sorted(metrics))
+    logger.info(
+        "Scoring %d rows across %d directions with metrics=%s",
+        len(df),
+        df.groupby(["src_lang", "tgt_lang"]).ngroups,
+        sorted(metrics),
+    )
 
     if "chrf" in metrics:
         from bouquet_eval.metrics.chrf import score_chrfpp
@@ -349,6 +385,7 @@ def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
             device=args.metricx_device,
             qe=True if args.metricx_qe else None,
         )
+        logger.info("Scoring with MetricX configured as %s", cfg)
         scorer = MetricXScorer(cfg)
         scores = scorer.score(
             df["mt_text"].tolist(),
