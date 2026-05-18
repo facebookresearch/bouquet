@@ -1,14 +1,31 @@
 """Command-line entry point for ``bouquet-eval``.
 
-Three subcommands:
+Four subcommands:
 
   translate  - run translations for one or more directions, write JSONL files
-  score      - score existing JSONL files with ChrF++, MetricX, GlotLID
-  run        - translate then score in a single process
+  score      - score existing JSONL files, write per-direction scored parquets
+  aggregate  - concatenate per-direction scored parquets into final outputs
+  run        - translate, then score, then (when unsharded) aggregate
 
 All heavy imports (vllm, torch, transformers, sacrebleu, datasets) are deferred
 into the subcommand handlers so ``bouquet-eval --help`` works on a CPU-only,
 minimal-deps install.
+
+Parallelism model
+-----------------
+The CLI does no process spawning of its own. To use multiple GPUs (one node or
+many), shell out N processes pinned via ``CUDA_VISIBLE_DEVICES`` and pass each
+a disjoint ``--shard I/N``::
+
+    for i in 0 1 2 3 4 5 6 7; do
+      CUDA_VISIBLE_DEVICES=$i bouquet-eval run \\
+        --backend vllm --model meta-llama/Llama-3.1-8B-Instruct \\
+        --all --shard $i/8 --output-dir runs/me/ &
+    done; wait
+    bouquet-eval aggregate --output-dir runs/me/
+
+Atomic per-direction writes guarantee that concurrent shard processes never
+collide; resume is at the direction level for both translate and score.
 """
 
 from __future__ import annotations
@@ -42,6 +59,22 @@ def _add_direction_args(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--all", action="store_true", help="Run every direction available in the dataset (~1062)."
+    )
+
+
+def _add_shard_arg(p: argparse.ArgumentParser) -> None:
+    """``--shard I/N`` is shared by translate, score and run.
+
+    Defined in its own helper so the ``run`` subcommand (which composes
+    translate + score arg groups) doesn't double-register it.
+    """
+    p.add_argument(
+        "--shard",
+        default=None,
+        help="Process only shard I of N after resolving directions, formatted as "
+        "'I/N' (e.g. '0/8'). The user is responsible for spawning N processes "
+        "(typically via a shell loop with CUDA_VISIBLE_DEVICES) and for calling "
+        "`bouquet-eval aggregate` once they all finish.",
     )
 
 
@@ -88,9 +121,24 @@ def _add_translate_args(p: argparse.ArgumentParser) -> None:
         "--limit", type=int, default=None, help="Max sentences per direction (default: all 854)."
     )
     # vllm-specific
-    p.add_argument("--tensor-parallel-size", type=int, default=1)
+    p.add_argument(
+        "--tensor-parallel-size",
+        type=int,
+        default=1,
+        help="vLLM tensor parallelism. Use only when the model doesn't fit on a "
+        "single GPU; otherwise prefer data parallelism via the shell loop + --shard.",
+    )
     p.add_argument("--dtype", default="bfloat16")
-    p.add_argument("--max-model-len", type=int, default=None)
+    p.add_argument(
+        "--max-model-len",
+        type=int,
+        default=4096,
+        help="vLLM max sequence length (prompt + generation). BOUQuET sentences "
+        "are short, so we cap this well below the model's native context: "
+        "e.g. gemma-3-27b-it advertises 131K, which forces vLLM to reserve a "
+        "huge KV cache and OOMs on a single GPU. Pass a larger value to use "
+        "the model's full advertised context.",
+    )
     p.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     p.add_argument("--tokenizer", default=None)
     p.add_argument(
@@ -127,16 +175,33 @@ def build_parser() -> argparse.ArgumentParser:
     sp_t.add_argument("--output-dir", required=True)
     _add_direction_args(sp_t)
     _add_translate_args(sp_t)
+    _add_shard_arg(sp_t)
 
-    sp_s = sub.add_parser("score", help="Score existing translation JSONL files.")
+    sp_s = sub.add_parser(
+        "score",
+        help="Score existing translation JSONL files; writes per-direction parquets.",
+    )
     sp_s.add_argument("--output-dir", required=True)
+    _add_direction_args(sp_s)
     _add_score_args(sp_s)
+    _add_shard_arg(sp_s)
 
-    sp_r = sub.add_parser("run", help="Translate, then score, in one process.")
+    sp_a = sub.add_parser(
+        "aggregate",
+        help="Concatenate per-direction scored parquets into scores.csv + scored_rows.parquet.",
+    )
+    sp_a.add_argument("--output-dir", required=True)
+
+    sp_r = sub.add_parser(
+        "run",
+        help="Translate, then score, then aggregate (the aggregate step is "
+        "skipped when --shard is set; the user runs it once at the end).",
+    )
     sp_r.add_argument("--output-dir", required=True)
     _add_direction_args(sp_r)
     _add_translate_args(sp_r)
     _add_score_args(sp_r)
+    _add_shard_arg(sp_r)
 
     return p
 
@@ -144,10 +209,33 @@ def build_parser() -> argparse.ArgumentParser:
 # ---------------------------- helpers ------------------------------------- #
 
 
-def _resolve_directions(args) -> list[tuple[str, str]]:
+def _parse_shard(spec: str) -> tuple[int, int]:
+    """Parse ``"I/N"`` into ``(i, n)`` with ``0 <= i < n`` and ``n >= 1``."""
+    try:
+        i_str, n_str = spec.split("/", 1)
+        i, n = int(i_str), int(n_str)
+    except (ValueError, AttributeError) as e:
+        raise SystemExit(
+            f"--shard must be of the form 'I/N' (e.g. '0/8'), got {spec!r}."
+        ) from e
+    if n < 1 or not (0 <= i < n):
+        raise SystemExit(f"--shard 'I/N' must satisfy 1 <= N and 0 <= I < N, got {spec!r}.")
+    return i, n
+
+
+def _apply_shard(items: list, shard: str | None) -> list:
+    if not shard:
+        return items
+    i, n = _parse_shard(shard)
+    sliced = items[i::n]
+    logger.info("--shard %s -> %d of %d item(s) for this worker.", shard, len(sliced), len(items))
+    return sliced
+
+
+def _resolve_directions_for_translate(args) -> list[tuple[str, str]]:
+    """Translate uses the BOUQuET dataset's direction index as the source of truth."""
     from bouquet_eval.data import select_directions
 
-    explicit = None
     if args.directions:
         explicit = []
         for tok in args.directions.split(","):
@@ -158,10 +246,51 @@ def _resolve_directions(args) -> list[tuple[str, str]]:
                 raise SystemExit(f"Bad direction {tok!r}; expected SRC-TGT.")
             s, t = tok.split("-", 1)
             explicit.append((s, t))
-        return list(select_directions(explicit=explicit))
-    if not args.all and not args.src_lang and not args.tgt_lang:
-        raise SystemExit("Specify --all, --directions, --src-lang, or --tgt-lang.")
-    return list(select_directions(src_filter=args.src_lang, tgt_filter=args.tgt_lang))
+        directions = list(select_directions(explicit=explicit))
+    else:
+        if not args.all and not args.src_lang and not args.tgt_lang:
+            raise SystemExit("Specify --all, --directions, --src-lang, or --tgt-lang.")
+        directions = list(
+            select_directions(src_filter=args.src_lang, tgt_filter=args.tgt_lang)
+        )
+    return _apply_shard(directions, getattr(args, "shard", None))
+
+
+def _resolve_directions_for_score(args, output_dir: Path) -> list[tuple[str, str]]:
+    """Score uses the JSONL files already on disk as the source of truth.
+
+    If the user passed direction filters, intersect with what's on disk so that
+    e.g. ``--src-lang eng_Latn`` works just like during translation.
+    """
+    on_disk: list[tuple[str, str]] = []
+    for f in sorted(output_dir.glob("*-*.jsonl")):
+        stem = f.stem
+        if "-" not in stem:
+            continue
+        s, t = stem.split("-", 1)
+        on_disk.append((s, t))
+    if not on_disk:
+        raise SystemExit(f"No translation JSONL files found in {output_dir}.")
+
+    if args.directions:
+        wanted = set()
+        for tok in args.directions.split(","):
+            tok = tok.strip()
+            if tok and "-" in tok:
+                s, t = tok.split("-", 1)
+                wanted.add((s, t))
+        directions = [d for d in on_disk if d in wanted]
+    elif args.src_lang or args.tgt_lang:
+        src_set = set(args.src_lang) if args.src_lang else None
+        tgt_set = set(args.tgt_lang) if args.tgt_lang else None
+        directions = [
+            (s, t) for s, t in on_disk
+            if (src_set is None or s in src_set) and (tgt_set is None or t in tgt_set)
+        ]
+    else:
+        directions = on_disk
+
+    return _apply_shard(directions, getattr(args, "shard", None))
 
 
 def _parse_kwargs_arg(raw: str | None, flag: str) -> dict | None:
@@ -177,11 +306,7 @@ def _parse_kwargs_arg(raw: str | None, flag: str) -> dict | None:
 
 
 def _build_translator(args):
-    """Construct a translator from CLI args.
-
-    If ``--translator`` is given, that wins and ``--backend`` / ``--model`` are
-    ignored. Otherwise both ``--backend`` and ``--model`` are required.
-    """
+    """Construct a translator from CLI args."""
     if args.translator:
         from bouquet_eval.translate import load_translator_from_spec
 
@@ -223,7 +348,6 @@ def _build_translator(args):
 
 
 def _build_prompt_fn(args):
-    """Return a custom prompt fn from --prompt-fn / --prompt-kwargs, or None."""
     if not args.prompt_fn:
         return None
     from bouquet_eval.prompt import load_prompt_fn_from_spec
@@ -233,23 +357,21 @@ def _build_prompt_fn(args):
 
 
 def _write_manifest(args, output_dir: Path, directions: list[tuple[str, str]]) -> None:
-    """Persist the run configuration so leaderboard reviewers can verify it.
-
-    Merges with any existing manifest (so resumed runs append rather than
-    silently overwrite). Never crashes the run on failure -- best-effort.
+    """Persist the run configuration. Always appends a new entry per call so a
+    re-run / shard / resume preserves the full history.
     """
     from bouquet_eval import __version__
     from bouquet_eval.data import DATASET_NAME, DEFAULT_CONFIG, DEFAULT_SPLIT
     from bouquet_eval.prompt import USER_TEMPLATE
 
     parsed_translator_kwargs = None
-    if args.translator_kwargs:
+    if getattr(args, "translator_kwargs", None):
         try:
             parsed_translator_kwargs = json.loads(args.translator_kwargs)
         except json.JSONDecodeError:
-            parsed_translator_kwargs = args.translator_kwargs  # keep raw on parse failure
+            parsed_translator_kwargs = args.translator_kwargs
     parsed_prompt_kwargs = None
-    if args.prompt_kwargs:
+    if getattr(args, "prompt_kwargs", None):
         try:
             parsed_prompt_kwargs = json.loads(args.prompt_kwargs)
         except json.JSONDecodeError:
@@ -258,27 +380,27 @@ def _write_manifest(args, output_dir: Path, directions: list[tuple[str, str]]) -
     entry = {
         "bouquet_eval_version": __version__,
         "argv": sys.argv,
-        "backend": args.backend,
-        "model": args.model,
-        "translator": args.translator,
+        "backend": getattr(args, "backend", None),
+        "model": getattr(args, "model", None),
+        "translator": getattr(args, "translator", None),
         "translator_kwargs": parsed_translator_kwargs,
-        "system_prompt": args.system_prompt,
+        "system_prompt": getattr(args, "system_prompt", ""),
         "sampling": {
-            "max_tokens": args.max_tokens,
-            "temperature": args.temperature,
-            "top_p": args.top_p,
-            "seed": args.seed,
+            "max_tokens": getattr(args, "max_tokens", None),
+            "temperature": getattr(args, "temperature", None),
+            "top_p": getattr(args, "top_p", None),
+            "seed": getattr(args, "seed", None),
         },
-        "prompt_fn": args.prompt_fn,
+        "prompt_fn": getattr(args, "prompt_fn", None),
         "prompt_kwargs": parsed_prompt_kwargs,
-        # Only meaningful when using the default prompt fn; left as the literal
-        # template string for transparency in the canonical case.
-        "prompt_template": None if args.prompt_fn else USER_TEMPLATE,
+        "shard": getattr(args, "shard", None),
+        "tensor_parallel_size": getattr(args, "tensor_parallel_size", 1),
+        "prompt_template": None if getattr(args, "prompt_fn", None) else USER_TEMPLATE,
         "dataset": {
             "name": DATASET_NAME,
             "config": DEFAULT_CONFIG,
             "split": DEFAULT_SPLIT,
-            "limit": args.limit,
+            "limit": getattr(args, "limit", None),
         },
         "num_directions": len(directions),
     }
@@ -307,7 +429,7 @@ def _do_translate(args) -> list[tuple[str, str]]:
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    directions = _resolve_directions(args)
+    directions = _resolve_directions_for_translate(args)
     logger.info("Resolved %d direction(s).", len(directions))
 
     todo = [(s, t) for s, t in directions if not is_complete(direction_path(output_dir, s, t))]
@@ -328,6 +450,49 @@ def _do_translate(args) -> list[tuple[str, str]]:
     return directions
 
 
+# Names of every per-row metric column we know how to produce.
+_METRIC_COLS: dict[str, tuple[str, ...]] = {
+    "chrf": ("chrfpp",),
+    "glotlid": ("glotlid_score", "glotlid_pred"),
+    "metricx": ("metricx",),
+}
+
+
+def _scored_path(output_dir: Path, src: str, tgt: str) -> Path:
+    return output_dir / f"{src}-{tgt}.scored.parquet"
+
+
+def _direction_already_scored(path: Path, required_cols: set[str]) -> bool:
+    """True if ``path`` exists, is a valid parquet, and contains every requested metric column."""
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    try:
+        import pyarrow.parquet as pq
+
+        cols = set(pq.read_schema(path).names)
+    except Exception:
+        return False
+    return required_cols.issubset(cols)
+
+
+def _atomic_write_parquet(df, path: Path) -> None:
+    import os
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    os.close(fd)
+    try:
+        df.to_parquet(tmp, index=False)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
     import pandas as pd
 
@@ -335,40 +500,52 @@ def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
 
     output_dir = Path(args.output_dir)
     metrics = {m.strip() for m in args.metrics.split(",") if m.strip()}
-    valid = {"chrf", "metricx", "glotlid"}
+    valid = set(_METRIC_COLS.keys())
     bad = metrics - valid
     if bad:
         raise SystemExit(f"Unknown metrics: {sorted(bad)}; valid={sorted(valid)}.")
 
     if directions is None:
-        files = sorted(output_dir.glob("*-*.jsonl"))
-        if not files:
-            raise SystemExit(f"No translation JSONL files found in {output_dir}.")
-        directions = []
-        for f in files:
-            stem = f.stem
-            if "-" not in stem:
-                continue
-            s, t = stem.split("-", 1)
-            directions.append((s, t))
+        directions = _resolve_directions_for_score(args, output_dir)
+    else:
+        # Called from `run`: apply shard if set, since translate already filtered.
+        directions = _apply_shard(directions, getattr(args, "shard", None))
 
-    # Load all rows up front so we can run metric models once over the union.
-    all_rows: list[dict] = []
+    required_cols: set[str] = set()
+    for m in metrics:
+        required_cols.update(_METRIC_COLS[m])
+
+    # Resume at the per-direction level: skip directions whose .scored.parquet
+    # already contains every requested metric column.
+    todo: list[tuple[str, str]] = []
     for s, t in directions:
+        if _direction_already_scored(_scored_path(output_dir, s, t), required_cols):
+            logger.info("[skip] %s-%s (already scored with %s)", s, t, sorted(required_cols))
+        else:
+            todo.append((s, t))
+    if not todo:
+        logger.info("All %d direction(s) already scored.", len(directions))
+        _maybe_auto_aggregate(args, output_dir)
+        return
+
+    # Load all rows from the to-do directions into one df so we can run each
+    # metric model once over the union (best GPU utilization for MetricX).
+    rows: list[dict] = []
+    for s, t in todo:
         p = direction_path(output_dir, s, t)
         if not p.exists():
             logger.warning("[score] missing %s, skipping", p)
             continue
-        all_rows.extend(read_jsonl(p))
-    if not all_rows:
-        raise SystemExit("No rows to score.")
+        for r in read_jsonl(p):
+            r["__direction"] = f"{s}-{t}"
+            rows.append(r)
+    if not rows:
+        raise SystemExit("No rows to score (translation JSONL files missing for to-do directions).")
 
-    df = pd.DataFrame(all_rows)
+    df = pd.DataFrame(rows)
     logger.info(
-        "Scoring %d rows across %d directions with metrics=%s",
-        len(df),
-        df.groupby(["src_lang", "tgt_lang"]).ngroups,
-        sorted(metrics),
+        "Scoring %d row(s) across %d direction(s) with metrics=%s",
+        len(df), df["__direction"].nunique(), sorted(metrics),
     )
 
     if "chrf" in metrics:
@@ -394,15 +571,46 @@ def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
         )
         logger.info("Scoring with MetricX configured as %s", cfg)
         scorer = MetricXScorer(cfg)
-        scores = scorer.score(
+        df["metricx"] = scorer.score(
             df["mt_text"].tolist(),
             sources=df["src_text"].tolist(),
             references=None if args.metricx_qe else df["ref_text"].tolist(),
             progress_bar=True,
         )
-        df["metricx"] = scores
 
-    # Per-direction summary
+    # Atomic split-write: one parquet per direction. Drop the synthetic
+    # __direction column from the persisted output.
+    for direction, sub in df.groupby("__direction", sort=False):
+        s, t = direction.split("-", 1)
+        out_path = _scored_path(output_dir, s, t)
+        _atomic_write_parquet(sub.drop(columns="__direction"), out_path)
+        logger.info("[scored] %s-%s -> %s (%d rows)", s, t, out_path, len(sub))
+
+    _maybe_auto_aggregate(args, output_dir)
+
+
+def _maybe_auto_aggregate(args, output_dir: Path) -> None:
+    """Aggregate at the end of an unsharded score (single-process convenience)."""
+    if getattr(args, "shard", None):
+        return
+    _do_aggregate_from_dir(output_dir)
+
+
+def _do_aggregate(args) -> None:
+    _do_aggregate_from_dir(Path(args.output_dir))
+
+
+def _do_aggregate_from_dir(output_dir: Path) -> None:
+    """Concatenate per-direction ``*.scored.parquet`` files into the final outputs."""
+    import pandas as pd
+
+    files = sorted(output_dir.glob("*-*.scored.parquet"))
+    if not files:
+        raise SystemExit(f"No per-direction scored parquets found in {output_dir}.")
+
+    parts = [pd.read_parquet(f) for f in files]
+    df = pd.concat(parts, ignore_index=True)
+
     metric_cols = [c for c in ("chrfpp", "metricx", "glotlid_score") if c in df.columns]
     summary = (
         df.groupby(["src_lang", "tgt_lang"])[metric_cols].mean().reset_index()
@@ -413,12 +621,10 @@ def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
     summary.to_csv(out_csv, index=False)
     logger.info("Wrote per-direction scores to %s", out_csv)
 
-    # Per-row outputs (optional but cheap and useful)
     full_parquet = output_dir / "scored_rows.parquet"
     df.to_parquet(full_parquet, index=False)
     logger.info("Wrote per-row scores to %s", full_parquet)
 
-    # Print a tiny aggregate so users see something useful immediately.
     if metric_cols:
         agg = df[metric_cols].mean()
         print("\n=== Aggregate (mean over all rows) ===")
@@ -432,9 +638,9 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO if args.verbose else logging.WARNING,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    # Defensive: seed Python/numpy/torch RNGs at process start so any custom
-    # translator or prompt-fn that touches randomness inherits a stable seed.
-    # vLLM is additionally seeded via its own LLM/SamplingParams.seed below.
+    # Seed Python/numpy/torch RNGs at process start so any custom translator or
+    # prompt-fn that touches randomness inherits a stable seed. vLLM is
+    # additionally seeded via its own LLM/SamplingParams.seed.
     seed = getattr(args, "seed", None)
     if seed is not None:
         from bouquet_eval.translate import seed_everything
@@ -444,6 +650,8 @@ def main(argv: list[str] | None = None) -> int:
         _do_translate(args)
     elif args.cmd == "score":
         _do_score(args)
+    elif args.cmd == "aggregate":
+        _do_aggregate(args)
     elif args.cmd == "run":
         directions = _do_translate(args)
         _do_score(args, directions=directions)

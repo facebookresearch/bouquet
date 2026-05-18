@@ -68,27 +68,51 @@ bouquet-eval run \
     --output-dir runs/gpt-4o-mini/
 ```
 
-### Run all directions
+### Run all directions on an 8-GPU node
+
+`bouquet-eval` itself doesn't fork or pin GPUs — that's better handled by the shell, so the same recipe works on one node or many. The trick is `--shard I/N`: each process runs only directions `[I::N]`, and atomic per-direction outputs guarantee that concurrent processes never collide. For a model that fits on one GPU (≲ 30B at bf16), launch one process per GPU and aggregate at the end:
 
 ```bash
-bouquet-eval run \
+OUT=runs/llama-3.1-8b-full
+mkdir -p $OUT
+for i in 0 1 2 3 4 5 6 7; do
+  CUDA_VISIBLE_DEVICES=$i bouquet-eval run \
     --backend vllm --model meta-llama/Llama-3.1-8B-Instruct \
-    --tensor-parallel-size 8 \
-    --all \
-    --output-dir runs/llama-3.1-8b-full/
+    --all --shard $i/8 \
+    --output-dir $OUT \
+    > $OUT/shard_$i.log 2>&1 &
+done
+wait
+bouquet-eval aggregate --output-dir $OUT
 ```
 
-The dataset has ~1062 directions × 854 sentences. Each direction is written to its own JSONL file. **Re-running with the same `--output-dir` skips already-translated directions** (atomic writes guarantee a partial run never produces a corrupt file), so you can safely interrupt and resume.
+The same pattern works on Slurm (`srun --ntasks-per-node=8` + `--shard $SLURM_PROCID/$SLURM_NTASKS`) and across multiple nodes (have each node take a disjoint range of shard ranks; aggregate after `srun` finishes). Each shard process does both translation and scoring for its 1/N of the directions — MetricX loads once per shard and amortizes across all of that shard's rows.
 
----
+#### Choosing TP vs sharding
+
+Each shard process loads one full copy of the translation model. Pick by what fits on a single GPU at your inference dtype:
+
+| Model size (bf16) | Recommended config (8-GPU node) |
+|---|---|
+| ≤ ~30B | 8 shards, `--tensor-parallel-size 1` |
+| ~30–70B | 4 shards, `--tensor-parallel-size 2` |
+| 70B+ or very long context | 2 shards, `--tensor-parallel-size 4` |
+| >150B / 405B | 1 shard, `--tensor-parallel-size 8` |
+
+Translation, scoring, and aggregate are all independently resumable at the direction level: if a shard dies midway you re-run it (or even change `N`) and only the missing directions get reprocessed. The dataset has ~1062 directions × 854 sentences; each direction is written as its own JSONL (translation) and as its own `<src>-<tgt>.scored.parquet` (scoring).
 
 ## CLI reference
 
 ```
-bouquet-eval translate --output-dir DIR [--all | --src-lang ... | --tgt-lang ... | --directions ...]
-                       --backend {vllm,openai} --model NAME [--system-prompt ...] [--limit N] ...
-bouquet-eval score     --output-dir DIR [--metrics chrf,metricx,glotlid] [--metricx-model ...]
-bouquet-eval run       (translate args) + (score args)
+bouquet-eval translate --output-dir DIR
+                       [--all | --src-lang ... | --tgt-lang ... | --directions ...] [--shard I/N]
+                       --backend {vllm,openai} --model NAME [--system-prompt ...] [--limit N]
+                       [--tensor-parallel-size N] ...
+bouquet-eval score     --output-dir DIR [--shard I/N]
+                       [--all | --src-lang ... | --tgt-lang ... | --directions ...]
+                       [--metrics chrf,metricx,glotlid] [--metricx-model ...]
+bouquet-eval aggregate --output-dir DIR
+bouquet-eval run       (translate args) + (score args) [--shard I/N]
 ```
 
 Direction selection (any combination):
@@ -102,6 +126,7 @@ Useful flags:
 - `--limit N`: take only the first N sentences per direction (handy for smoke tests).
 - `--system-prompt "..."`: prepend a system message; default is empty.
 - `--temperature 0 --seed 0`: greedy by default, for reproducibility.
+- Sharding: `--shard I/N` makes a single process handle only directions `[I::N]`. Multi-GPU / multi-node parallelism is done by spawning N shard processes from the shell (see *Run all directions on an 8-GPU node* above) and calling `bouquet-eval aggregate` once they all finish.
 - vLLM: `--tensor-parallel-size`, `--dtype`, `--max-model-len`, `--gpu-memory-utilization`, `--deterministic` (turns off some vLLM optimisations for tighter run-to-run reproducibility, at the cost of throughput).
 - OpenAI: `--base-url`, `--api-key-env`, `--concurrency` (parallel HTTP requests).
 - MetricX: `--metricx-model`, `--metricx-device`, `--metricx-qe`.
@@ -112,14 +137,16 @@ Useful flags:
 
 ```
 runs/<your-model>/
-├── eng_Latn-fra_Latn.jsonl        # per-direction translations
+├── eng_Latn-fra_Latn.jsonl                 # translation, one row per sentence
+├── eng_Latn-fra_Latn.scored.parquet        # scoring,    one row per sentence
 ├── eng_Latn-deu_Latn.jsonl
+├── eng_Latn-deu_Latn.scored.parquet
 ├── ...
-├── scores.csv                      # per-direction mean of each metric
-└── scored_rows.parquet             # per-sentence details with all metric columns
+├── scores.csv                              # produced by `aggregate`: per-direction means
+└── scored_rows.parquet                     # produced by `aggregate`: concatenated per-row
 ```
 
-Each translation JSONL row contains: `src_lang`, `tgt_lang`, `src_text`, `ref_text`, `mt_text`. After `score`, the parquet file additionally contains `chrfpp`, `metricx`, `glotlid_score`, `glotlid_pred`.
+Each translation JSONL row contains: `src_lang`, `tgt_lang`, `src_text`, `ref_text`, `mt_text`. Each `<src>-<tgt>.scored.parquet` produced by `score` carries those columns plus whichever of `chrfpp`, `metricx`, `glotlid_score`, `glotlid_pred` were requested. `aggregate` concatenates them into `scored_rows.parquet` and emits per-direction means as `scores.csv`. The `score` command auto-runs `aggregate` for you when `--shard` is absent.
 
 ---
 

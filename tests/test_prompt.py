@@ -15,7 +15,7 @@ def test_build_prompt_format():
     assert "English" in out
     assert "French" in out
     assert "Hello world." in out
-    assert "Output only the translation" in out
+    assert " write only its translation" in out
 
 
 def test_build_prompts_batch():
@@ -25,5 +25,5 @@ def test_build_prompts_batch():
 
 
 def test_some_high_resource_langs_present():
-    for code in ["eng_Latn", "spa_Latn", "rus_Cyrl", "jpn_Jpan", "arb_Arab", "hin_Deva"]:
+    for code in ["eng_Latn", "spa_Latn", "rus_Cyrl", "jpn_Jpan", "arz_Arab", "hin_Deva"]:
         assert code in LANG_NAMES

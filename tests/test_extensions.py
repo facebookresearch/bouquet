@@ -23,6 +23,7 @@ from bouquet_eval import (
 
 # ---------- a tiny in-process translator we'll re-use across tests ----------
 
+
 class EchoTranslator:
     """Returns the source text from each prompt (assumes our default template)."""
 
@@ -39,6 +40,7 @@ def echo_factory(prefix: str = "") -> EchoTranslator:
 
 
 # ---------- prompt fns used to test the prompt-fn extension API ------------
+
 
 def shouty_prompt(src_lang: str, tgt_lang: str, src_text: str) -> str:
     """A plain function (no factory) — should load directly from spec."""
@@ -63,6 +65,7 @@ sys.modules[__name__].make_prefixed_prompt = make_prefixed_prompt
 
 # ---------- Protocol ----------
 
+
 def test_protocol_is_runtime_checkable():
     assert isinstance(EchoTranslator(), Translator)
 
@@ -73,6 +76,7 @@ def test_protocol_is_runtime_checkable():
 
 
 # ---------- load_translator_from_spec ----------
+
 
 def test_load_from_spec_class():
     obj = load_translator_from_spec(f"{__name__}:EchoTranslator", {"prefix": "X:"})
@@ -112,6 +116,7 @@ def test_load_from_spec_object_has_no_translate():
 
 # ---------- run_translation ----------
 
+
 @pytest.mark.slow  # downloads BOUQuET on first use of the cache
 def test_run_translation_writes_jsonl(tmp_path):
     out = tmp_path / "run"
@@ -128,7 +133,7 @@ def test_run_translation_writes_jsonl(tmp_path):
     rows = [json.loads(l) for l in f.read_text().splitlines() if l.strip()]
     assert len(rows) == 4
     for r in rows:
-        assert r["mt_text"] == r["src_text"]  # echo translator
+        assert r["src_text"] in r["mt_text"]  # echo translator + prompt template
 
 
 @pytest.mark.slow
@@ -174,21 +179,30 @@ def test_run_translation_rejects_bad_translator_output(tmp_path, monkeypatch):
 
 # ---------- CLI integration: --translator + manifest ----------
 
+
 @pytest.mark.slow
 def test_cli_with_custom_translator_and_manifest(tmp_path):
     out = tmp_path / "run"
     from bouquet_eval.cli import main
 
-    rc = main([
-        "-v",
-        "translate",
-        "--translator", f"{__name__}:EchoTranslator",
-        "--translator-kwargs", json.dumps({"prefix": "ECHO: "}),
-        "--src-lang", "eng_Latn",
-        "--tgt-lang", "fra_Latn",
-        "--limit", "2",
-        "--output-dir", str(out),
-    ])
+    rc = main(
+        [
+            "-v",
+            "translate",
+            "--translator",
+            f"{__name__}:EchoTranslator",
+            "--translator-kwargs",
+            json.dumps({"prefix": "ECHO: "}),
+            "--src-lang",
+            "eng_Latn",
+            "--tgt-lang",
+            "fra_Latn",
+            "--limit",
+            "2",
+            "--output-dir",
+            str(out),
+        ]
+    )
     assert rc == 0
 
     f = out / "eng_Latn-fra_Latn.jsonl"
@@ -216,25 +230,38 @@ def test_cli_rejects_missing_translator_and_backend(tmp_path):
     from bouquet_eval.cli import main
 
     with pytest.raises(SystemExit, match="--translator"):
-        main([
-            "translate",
-            "--src-lang", "eng_Latn",
-            "--tgt-lang", "fra_Latn",
-            "--output-dir", str(tmp_path / "x"),
-        ])
+        main(
+            [
+                "translate",
+                "--src-lang",
+                "eng_Latn",
+                "--tgt-lang",
+                "fra_Latn",
+                "--output-dir",
+                str(tmp_path / "x"),
+            ]
+        )
 
 
 def test_cli_rejects_bad_translator_kwargs(tmp_path):
     from bouquet_eval.cli import main
 
     with pytest.raises(SystemExit, match="not valid JSON"):
-        main([
-            "translate",
-            "--translator", f"{__name__}:EchoTranslator",
-            "--translator-kwargs", "{not json",
-            "--src-lang", "eng_Latn", "--tgt-lang", "fra_Latn",
-            "--output-dir", str(tmp_path / "x"),
-        ])
+        main(
+            [
+                "translate",
+                "--translator",
+                f"{__name__}:EchoTranslator",
+                "--translator-kwargs",
+                "{not json",
+                "--src-lang",
+                "eng_Latn",
+                "--tgt-lang",
+                "fra_Latn",
+                "--output-dir",
+                str(tmp_path / "x"),
+            ]
+        )
 
 
 @pytest.mark.slow
@@ -244,16 +271,24 @@ def test_cli_manifest_appends_on_resume(tmp_path):
     from bouquet_eval.cli import main
 
     for prefix in ("A: ", "B: "):
-        rc = main([
-            "translate",
-            "--translator", f"{__name__}:EchoTranslator",
-            "--translator-kwargs", json.dumps({"prefix": prefix}),
-            # Use a different direction the second time so resume doesn't no-op.
-            "--src-lang", "eng_Latn",
-            "--tgt-lang", "fra_Latn" if prefix == "A: " else "deu_Latn",
-            "--limit", "1",
-            "--output-dir", str(out),
-        ])
+        rc = main(
+            [
+                "translate",
+                "--translator",
+                f"{__name__}:EchoTranslator",
+                "--translator-kwargs",
+                json.dumps({"prefix": prefix}),
+                # Use a different direction the second time so resume doesn't no-op.
+                "--src-lang",
+                "eng_Latn",
+                "--tgt-lang",
+                "fra_Latn" if prefix == "A: " else "deu_Latn",
+                "--limit",
+                "1",
+                "--output-dir",
+                str(out),
+            ]
+        )
         assert rc == 0
 
     history = json.loads((out / "manifest.json").read_text())
@@ -263,6 +298,7 @@ def test_cli_manifest_appends_on_resume(tmp_path):
 
 
 # ---------- prompt-fn extension API ----------
+
 
 def test_prompt_fn_protocol_is_callable_alias():
     """PromptFn is a callable type alias; user functions just need to match it."""
@@ -282,9 +318,7 @@ def test_load_prompt_fn_plain_function():
 
 def test_load_prompt_fn_factory_with_kwargs():
     """When kwargs are given, the named attr is called as a factory."""
-    fn = load_prompt_fn_from_spec(
-        f"{__name__}:make_prefixed_prompt", {"prefix": "RAG:"}
-    )
+    fn = load_prompt_fn_from_spec(f"{__name__}:make_prefixed_prompt", {"prefix": "RAG:"})
     assert fn("a", "b", "c") == "RAG: a->b: c"
 
 
@@ -352,17 +386,26 @@ def test_cli_with_custom_prompt_fn_records_in_manifest(tmp_path):
     out = tmp_path / "run"
     from bouquet_eval.cli import main
 
-    rc = main([
-        "-v",
-        "translate",
-        "--translator", f"{__name__}:EchoTranslator",
-        "--prompt-fn", f"{__name__}:make_prefixed_prompt",
-        "--prompt-kwargs", json.dumps({"prefix": "PFX:"}),
-        "--src-lang", "eng_Latn",
-        "--tgt-lang", "fra_Latn",
-        "--limit", "1",
-        "--output-dir", str(out),
-    ])
+    rc = main(
+        [
+            "-v",
+            "translate",
+            "--translator",
+            f"{__name__}:EchoTranslator",
+            "--prompt-fn",
+            f"{__name__}:make_prefixed_prompt",
+            "--prompt-kwargs",
+            json.dumps({"prefix": "PFX:"}),
+            "--src-lang",
+            "eng_Latn",
+            "--tgt-lang",
+            "fra_Latn",
+            "--limit",
+            "1",
+            "--output-dir",
+            str(out),
+        ]
+    )
     assert rc == 0
 
     rows = [
@@ -384,11 +427,20 @@ def test_cli_rejects_bad_prompt_kwargs(tmp_path):
     from bouquet_eval.cli import main
 
     with pytest.raises(SystemExit, match="not valid JSON"):
-        main([
-            "translate",
-            "--translator", f"{__name__}:EchoTranslator",
-            "--prompt-fn", f"{__name__}:shouty_prompt",
-            "--prompt-kwargs", "{not json",
-            "--src-lang", "eng_Latn", "--tgt-lang", "fra_Latn",
-            "--output-dir", str(tmp_path / "x"),
-        ])
+        main(
+            [
+                "translate",
+                "--translator",
+                f"{__name__}:EchoTranslator",
+                "--prompt-fn",
+                f"{__name__}:shouty_prompt",
+                "--prompt-kwargs",
+                "{not json",
+                "--src-lang",
+                "eng_Latn",
+                "--tgt-lang",
+                "fra_Latn",
+                "--output-dir",
+                str(tmp_path / "x"),
+            ]
+        )
