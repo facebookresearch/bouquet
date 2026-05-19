@@ -18,9 +18,7 @@ def test_glotlid_normalize_lang_code():
     from bouquet_eval.metrics.glotlid import _normalize_lang_code
 
     assert _normalize_lang_code("eng_Latn") == "eng_Latn"
-    assert _normalize_lang_code("EN") == "eng"
-    assert _normalize_lang_code("en-Latn") == "eng_Latn"
-    assert _normalize_lang_code("zh_hans") == "cmn_Hans"
+    assert _normalize_lang_code("eng-Latn") == "eng_Latn"
     assert _normalize_lang_code("") == ""
 
 

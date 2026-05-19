@@ -69,7 +69,7 @@ def score_glotlid(
     model,
     texts: list[str],
     labels: list[str],
-    k: int = 1000,
+    k: int = 100,
     adjust_codes: bool = True,
     allowed_mislabels: dict[str, list[str]] | None = None,
 ) -> tuple[list[float], list[str]]:
