@@ -14,9 +14,3 @@ def score_chrfpp(translations: list[str], references: list[str]) -> list[float]:
     scorer = CHRF(word_order=2)
     return [scorer.sentence_score(mt, [ref]).score for mt, ref in zip(translations, references)]
 
-
-def corpus_chrfpp(translations: list[str], references: list[str]) -> float:
-    """Corpus-level ChrF++ (a single float in [0, 100])."""
-    from sacrebleu.metrics import CHRF
-
-    return CHRF(word_order=2).corpus_score(translations, [references]).score

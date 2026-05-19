@@ -1,6 +1,6 @@
 import pytest
 
-from bouquet_eval.metrics.chrf import corpus_chrfpp, score_chrfpp
+from bouquet_eval.metrics.chrf import score_chrfpp
 
 
 def test_chrf_perfect():
@@ -12,15 +12,6 @@ def test_chrf_perfect():
 def test_chrf_zero_for_disjoint():
     scores = score_chrfpp(["abc"], ["xyz"])
     assert scores[0] < 5.0
-
-
-def test_chrf_corpus_within_range():
-    s = corpus_chrfpp(
-        ["the cat sat on the mat", "hello world"],
-        ["the cat sat on the mat", "hello world!"],
-    )
-    assert 0.0 <= s <= 100.0
-    assert s > 80.0  # near-identical
 
 
 def test_glotlid_normalize_lang_code():

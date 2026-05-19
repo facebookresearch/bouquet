@@ -15,17 +15,19 @@ from __future__ import annotations
 
 import warnings
 from functools import lru_cache
-from typing import Dict, List, Optional, Tuple
 
 
 # Hand-curated mapping from BOUQuET/FLORES codes to GlotLID labels.
 GLOTLID_REMAP = {
+    # These are basically different ways to call the same language
     "tgl_Latn": "fil_Latn",
     "kor_Kore": "kor_Hang",
+    # Here we map an individual language to its supported macrolanguage
     "arz_Latn": "arb_Latn",
     "pes_Arab": "fas_Arab",
     "prs_Arab": "fas_Arab",
     "dgo_Deva": "doi_Deva",
+    # Here we merge two scripts into one
     "cmn_Hans": "cmn_Hani",
     "cmn_Hant": "cmn_Hani",
     "wuu_Hans": "wuu_Hani",
@@ -34,26 +36,12 @@ GLOTLID_REMAP = {
 
 
 def _normalize_lang_code(code: str) -> str:
-    """Lightweight normalization of an ISO-639-3 + script code.
-
-    Replaces the FAIR-internal ``fairlangs.normalization.normalize_language_code``.
-    Handles common aliases and lower-cases the language part / title-cases the script.
-    """
+    """Lightweight normalization of an ISO-639-3 + script code."""
     if not code:
         return code
-    # Common 2-letter ISO-639-1 to 3-letter ISO-639-3 fallbacks, only for the most frequent ones.
-    iso1to3 = {
-        "en": "eng", "fr": "fra", "es": "spa", "de": "deu", "it": "ita",
-        "pt": "por", "ru": "rus", "zh": "cmn", "ja": "jpn", "ko": "kor",
-        "ar": "arb", "hi": "hin", "bn": "ben", "tr": "tur", "nl": "nld",
-        "pl": "pol", "uk": "ukr", "vi": "vie", "th": "tha", "fa": "fas",
-        "he": "heb", "id": "ind", "ms": "msa", "sw": "swa",
-    }
     parts = code.replace("-", "_").split("_", 1)
     lang = parts[0].lower()
     script = parts[1] if len(parts) > 1 else ""
-    if len(lang) == 2 and lang in iso1to3:
-        lang = iso1to3[lang]
     if script:
         script = script.title()
         return f"{lang}_{script}"
@@ -70,7 +58,7 @@ def get_glotlid_model():
     return fasttext.load_model(path)
 
 
-def predict_lang(model, texts: List[str]) -> List[str]:
+def predict_lang(model, texts: list[str]) -> list[str]:
     """Top-1 language predictions for each text (without ``__label__`` prefix)."""
     stripped = [t.replace("\n", " ") for t in texts]
     labels, _ = model.predict(stripped)
@@ -79,12 +67,12 @@ def predict_lang(model, texts: List[str]) -> List[str]:
 
 def score_glotlid(
     model,
-    texts: List[str],
-    labels: List[str],
+    texts: list[str],
+    labels: list[str],
     k: int = 1000,
     adjust_codes: bool = True,
-    allowed_mislabels: Optional[Dict[str, List[str]]] = None,
-) -> Tuple[List[float], List[str]]:
+    allowed_mislabels: dict[str, list[str]] | None = None,
+) -> tuple[list[float], list[str]]:
     """Return (probs_for_expected_label, top1_predicted_label) for each row.
 
     Probabilities outside the top-k labels are treated as 0.
