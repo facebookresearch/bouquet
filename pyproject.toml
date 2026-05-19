@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bouquet-eval"
+version = "0.1.0"
+description = "Minimal pipeline to reproduce BOUQuET benchmark numbers and add new models to the leaderboard."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Meta FAIR" }]
+keywords = ["machine-translation", "evaluation", "bouquet", "benchmark"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+]
+
+dependencies = [
+    "datasets>=2.18",
+    "huggingface_hub>=0.24",
+    "transformers>=4.45",
+    "torch>=2.2",
+    "sacrebleu>=2.6.0",
+    "fasttext>=0.9.3",
+    "pandas>=2.0",
+    "pyarrow>=14.0",
+    "tqdm>=4.66",
+    "openai>=1.40",
+]
+
+[project.optional-dependencies]
+vllm = ["vllm>=0.6.0"]
+dev = ["pytest>=8.0", "pytest-cov", "ruff>=0.6"]
+
+[project.scripts]
+bouquet-eval = "bouquet_eval.cli:main"
+
+[project.urls]
+Homepage = "https://huggingface.co/datasets/facebook/bouquet"
+
+[tool.setuptools.packages.find]
+include = ["bouquet_eval*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+markers = [
+    "gpu: requires a GPU",
+    "slow: slow test (downloads models)",
+]

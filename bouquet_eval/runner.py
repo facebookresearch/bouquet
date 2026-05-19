@@ -1,0 +1,106 @@
+"""Public translation runner — drives a :class:`Translator` over BOUQuET directions.
+
+Programmatic users can build their own translator and call :func:`run_translation`
+directly, bypassing the CLI entirely::
+
+    from bouquet_eval import run_translation, Translator
+    from bouquet_eval.data import select_directions
+
+    class MyTranslator:
+        def translate(self, prompts: list[str]) -> list[str]:
+            ...  # whatever the user wants
+
+    run_translation(
+        translator=MyTranslator(),
+        directions=select_directions(src_filter=["eng_Latn"]),
+        output_dir="runs/mine/",
+    )
+
+The same atomic-write + resume guarantees as the CLI apply: an interrupted run
+never leaves a partial output file, and a re-run skips directions whose JSONL is
+already complete.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from bouquet_eval.prompt import PromptFn
+    from bouquet_eval.translate import Translator
+
+logger = logging.getLogger(__name__)
+
+
+def run_translation(
+    translator: Translator,
+    directions: Iterable[tuple[str, str]],
+    output_dir: str | Path,
+    limit: int | None = None,
+    progress: bool = True,
+    prompt_fn: PromptFn | None = None,
+) -> list[tuple[str, str]]:
+    """Translate the given directions and write per-direction JSONL files.
+
+    Resumable: directions whose output file already passes :func:`is_complete`
+    are skipped without ever calling the translator. Returns the list of
+    directions that were actually translated in this call (not the skipped ones).
+
+    ``prompt_fn`` overrides the default zero-shot prompt builder. It must be
+    callable as ``fn(src_lang, tgt_lang, src_text) -> str``. See
+    :data:`bouquet_eval.prompt.PromptFn` and
+    :func:`bouquet_eval.prompt.load_prompt_fn_from_spec` for details.
+    """
+    from tqdm.auto import tqdm
+
+    from bouquet_eval.data import load_direction
+    from bouquet_eval.io import direction_path, is_complete, write_jsonl
+    from bouquet_eval.prompt import build_prompts
+
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    all_directions = list(directions)
+
+    todo: list[tuple[str, str]] = []
+    for src, tgt in all_directions:
+        if is_complete(direction_path(out, src, tgt)):
+            logger.info("[skip] %s-%s (already done)", src, tgt)
+        else:
+            todo.append((src, tgt))
+
+    if not todo:
+        logger.info("All %d direction(s) already complete.", len(all_directions))
+        return []
+
+    iterator = tqdm(todo, desc="directions") if progress else todo
+    translated: list[tuple[str, str]] = []
+    for src, tgt in iterator:
+        pairs = load_direction(src, tgt, limit=limit)
+        if not pairs:
+            logger.warning("[empty] %s-%s -- no rows in dataset", src, tgt)
+            continue
+        prompts = build_prompts(src, tgt, [p.src_text for p in pairs], prompt_fn=prompt_fn)
+        translations = translator.translate(prompts)
+        if len(translations) != len(prompts):
+            raise RuntimeError(
+                f"Translator returned {len(translations)} outputs for "
+                f"{len(prompts)} prompts on direction {src}-{tgt}."
+            )
+        rows = [
+            {
+                "src_lang": src,
+                "tgt_lang": tgt,
+                "src_text": pair.src_text,
+                "ref_text": pair.tgt_text,
+                "mt_text": mt,
+            }
+            for pair, mt in zip(pairs, translations, strict=True)
+        ]
+        write_jsonl(direction_path(out, src, tgt), rows)
+        translated.append((src, tgt))
+        logger.info("[done] %s-%s (%d rows)", src, tgt, len(rows))
+
+    return translated
