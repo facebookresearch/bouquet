@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 from bouquet_eval.io import direction_path, is_complete, read_jsonl, write_jsonl
@@ -55,3 +54,34 @@ def test_atomic_write_no_partial_file_on_failure(tmp_path, monkeypatch):
     assert p.read_text() == original
     # And no leftover .tmp files in the dir (best-effort cleanup).
     assert not list(tmp_path.glob("*.tmp"))
+
+def test_is_complete_validates_only_first_and_last(tmp_path):
+    """Speed optimization: middle lines are trusted (writer is atomic).
+
+    A file with valid first and last lines but garbage in the middle is
+    considered complete -- this is the deliberate tradeoff that lets resume
+    skip ~1M json.loads on large benchmark runs.
+    """
+    p = tmp_path / "mixed.jsonl"
+    p.write_text(
+        '{"good": "first"}\n'
+        'this line is not json at all\n'
+        '{"good": "last"}\n'
+    )
+    assert is_complete(p)
+    assert is_complete(p, expected_rows=3)
+
+
+def test_is_complete_catches_bad_last_line(tmp_path):
+    p = tmp_path / "trailing_garbage.jsonl"
+    p.write_text('{"ok": 1}\nnot json\n')
+    assert not is_complete(p)
+
+
+def test_is_complete_single_valid_line(tmp_path):
+    """Single-line file: first == last, must still pass."""
+    p = tmp_path / "one.jsonl"
+    p.write_text('{"only": 1}\n')
+    assert is_complete(p)
+    assert is_complete(p, expected_rows=1)
+

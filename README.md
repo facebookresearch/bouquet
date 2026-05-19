@@ -322,7 +322,7 @@ Total ~1.1K lines of Python. Heavy imports (vllm, torch, transformers) are lazy 
 
 MIT. See [`LICENSE`](LICENSE).
 
-The `MetricXScorer` implementation is adapted from
+The `MetricXScorer` implementation is informed by
 [`google-research/metricx`](https://github.com/google-research/metricx) (Apache-2.0).
 The GlotLID model is from
 [`cis-lmu/glotlid`](https://huggingface.co/cis-lmu/glotlid) (Apache-2.0).

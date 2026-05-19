@@ -19,22 +19,34 @@ def direction_path(output_dir: str | os.PathLike, src_lang: str, tgt_lang: str) 
 
 
 def is_complete(path: str | os.PathLike, expected_rows: int | None = None) -> bool:
-    """Return True if the file exists and is parseable JSONL of the expected length."""
+    """Cheap structural check: file exists, is non-empty, and its first and
+    last non-empty lines parse as JSON. The middle is **not** parsed.
+    If ``expected_rows`` is given, the (cheap) non-empty-line count must match.
+    """
     p = Path(path)
-    if not p.exists() or p.stat().st_size == 0:
-        return False
     try:
+        if not p.exists() or p.stat().st_size == 0:
+            return False
+        first_line: str | None = None
+        last_line: str | None = None
         n = 0
         with p.open("r", encoding="utf-8") as f:
             for line in f:
                 if line.strip():
-                    json.loads(line)
+                    if first_line is None:
+                        first_line = line
+                    last_line = line
                     n += 1
-        if expected_rows is not None and n != expected_rows:
+        if first_line is None:
             return False
-        return True
+        json.loads(first_line)
+        if last_line is not first_line:
+            json.loads(last_line)  # type: ignore[arg-type]
     except (OSError, json.JSONDecodeError):
         return False
+    if expected_rows is not None and n != expected_rows:
+        return False
+    return True
 
 
 def write_jsonl(path: str | os.PathLike, rows: list[dict]) -> None:
