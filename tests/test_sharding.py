@@ -300,3 +300,96 @@ def test_run_with_shard_scores_exactly_its_shard(tmp_path):
         f"shard scored {len(scored)} of {len(jsonl)} translated directions; "
         f"missing={sorted(set(jsonl) - set(scored))[:5]}..."
     )
+
+# --------------------- score writes a manifest ---------------------------- #
+
+
+def test_score_writes_score_phase_manifest(_scoring_workspace):
+    """`score` must append a phase='score' manifest entry recording metrics + metricx_*."""
+    output_dir, _directions = _scoring_workspace
+    from bouquet_eval.cli import main
+
+    # First score: chrf only -> metricx_* should be null.
+    rc = main([
+        "score", "--output-dir", str(output_dir),
+        "--metrics", "chrf",
+    ])
+    assert rc == 0
+
+    history = json.loads((output_dir / "manifest.json").read_text())
+    assert isinstance(history, list) and len(history) == 1
+    e = history[0]
+    assert e["phase"] == "score"
+    assert e["bouquet_eval_version"]
+    assert e["metrics"] == ["chrf"]
+    assert e["metricx_model"] is None
+    assert e["metricx_qe"] is None
+    assert e["shard"] is None
+    assert e["num_directions"] == 3
+
+
+def test_score_manifest_records_metricx_config_when_requested(_scoring_workspace, monkeypatch):
+    """When --metrics includes metricx, the manifest captures the metricx_* args."""
+    output_dir, _ = _scoring_workspace
+    from bouquet_eval.cli import main
+
+    # Stub MetricXScorer so we don't load a real GPU model.
+    class _FakeScorer:
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+        def score(self, translations, sources=None, references=None, progress_bar=False):
+            return [0.0] * len(translations)
+
+    monkeypatch.setattr("bouquet_eval.metrics.metricx.MetricXScorer", _FakeScorer)
+
+    rc = main([
+        "score", "--output-dir", str(output_dir),
+        "--metrics", "chrf,metricx",
+        "--metricx-model", "google/metricx-24-hybrid-xl-v2p6",
+        "--metricx-device", "cpu",
+        "--metricx-qe",
+    ])
+    assert rc == 0
+
+    history = json.loads((output_dir / "manifest.json").read_text())
+    score_entries = [e for e in history if e.get("phase") == "score"]
+    assert len(score_entries) == 1
+    e = score_entries[0]
+    assert sorted(e["metrics"]) == ["chrf", "metricx"]
+    assert e["metricx_model"] == "google/metricx-24-hybrid-xl-v2p6"
+    assert e["metricx_device"] == "cpu"
+    assert e["metricx_qe"] is True
+
+
+def test_run_appends_translate_then_score_manifest_entries(tmp_path, monkeypatch):
+    """`run` should produce both a translate and a score manifest entry."""
+    out = tmp_path / "shard-manifest"
+    from unittest.mock import patch as _patch
+
+    from bouquet_eval.cli import main
+
+    with _patch(
+        "bouquet_eval.translate.make_translator",
+        lambda *a, **kw: _EchoTranslator(),
+    ):
+        rc = main([
+            "run",
+            "--backend", "vllm", "--model", "fake",
+            "--src-lang", "eng_Latn", "--tgt-lang", "fra_Latn",
+            "--limit", "2",
+            "--metrics", "chrf",
+            "--output-dir", str(out),
+        ])
+    assert rc == 0
+
+    history = json.loads((out / "manifest.json").read_text())
+    phases = [e.get("phase") for e in history]
+    assert phases == ["translate", "score"]
+    # Translate entry keeps its old, rich shape.
+    assert history[0]["backend"] == "vllm"
+    assert history[0]["model"] == "fake"
+    assert "prompt_template" in history[0]
+    # Score entry keeps the scoring shape.
+    assert history[1]["metrics"] == ["chrf"]
+    assert history[1]["metricx_model"] is None

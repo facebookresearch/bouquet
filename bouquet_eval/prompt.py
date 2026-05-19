@@ -20,10 +20,6 @@ from typing import Any
 PromptFn = Callable[[str, str, str], str]
 """Signature: ``(src_lang, tgt_lang, src_text) -> rendered_user_message``."""
 
-WMT_STYLE_SHORT_TEMPLATE = (
-    "Translate the following text from {src_name} to {tgt_name}. "
-    "Output only the translation, with no explanations or quotes.\n\n{src_text}"
-)
 TOWER_STYLE_LONG_TEMPLATE = (
     "Translate the following text from {src_name} into {tgt_name}."
     "\nPlease write only its translation to {tgt_name}, without any additional comments."

@@ -6,9 +6,10 @@ budget. Uses bucketed batching: prompts are sorted by length and packed so
 that ``batch_size * max_seq_len <= max_batch_tokens``, which minimizes
 padding waste and avoids OOM with variable-length sequences.
 
-By default uses ``google/metricx-24-hybrid-xl-v2p6-bfloat16``. The model emits the
-quality score as the logit at vocab id 250089 of the first decoded token,
-clamped to [0, 25] (lower is better).
+By default uses ``google/metricx-24-hybrid-xl-v2p6`` (loaded in float32; pass a
+``-bfloat16`` repo variant such as ``google/metricx-24-hybrid-xl-v2p6-bfloat16``
+to run in bf16). The model emits the quality score as the logit at vocab id
+250089 of the first decoded token, clamped to [0, 25] (lower is better).
 """
 
 from __future__ import annotations

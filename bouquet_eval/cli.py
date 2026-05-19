@@ -356,54 +356,88 @@ def _build_prompt_fn(args):
     return load_prompt_fn_from_spec(args.prompt_fn, kwargs)
 
 
-def _write_manifest(args, output_dir: Path, directions: list[tuple[str, str]]) -> None:
-    """Persist the run configuration. Always appends a new entry per call so a
-    re-run / shard / resume preserves the full history.
+def _write_manifest(
+    args,
+    output_dir: Path,
+    directions: list[tuple[str, str]],
+    phase: str,
+) -> None:
+    """Append a phase-specific manifest entry to ``output_dir/manifest.json``.
+
+    ``phase`` is one of ``"translate"`` / ``"score"``. Each call appends a new
+    entry rather than overwriting, so a re-run / shard / resume preserves the
+    full history of every translate and score invocation that produced the
+    outputs in ``output_dir`` -- which is what a leaderboard reviewer needs to
+    reproduce the numbers.
+
+    Shared fields (in every entry): ``phase``, ``bouquet_eval_version``,
+    ``argv``, ``shard``, ``num_directions``.
+    Translate-only fields: backend/model/translator + sampling + prompt + dataset.
+    Score-only fields: ``metrics`` list + metricx_{model,device,qe}.
     """
+    if phase not in ("translate", "score"):
+        raise ValueError(f"Unknown manifest phase {phase!r}.")
+
     from bouquet_eval import __version__
-    from bouquet_eval.data import DATASET_NAME, DEFAULT_CONFIG, DEFAULT_SPLIT
-    from bouquet_eval.prompt import USER_TEMPLATE
 
-    parsed_translator_kwargs = None
-    if getattr(args, "translator_kwargs", None):
-        try:
-            parsed_translator_kwargs = json.loads(args.translator_kwargs)
-        except json.JSONDecodeError:
-            parsed_translator_kwargs = args.translator_kwargs
-    parsed_prompt_kwargs = None
-    if getattr(args, "prompt_kwargs", None):
-        try:
-            parsed_prompt_kwargs = json.loads(args.prompt_kwargs)
-        except json.JSONDecodeError:
-            parsed_prompt_kwargs = args.prompt_kwargs
-
-    entry = {
+    entry: dict = {
+        "phase": phase,
         "bouquet_eval_version": __version__,
         "argv": sys.argv,
-        "backend": getattr(args, "backend", None),
-        "model": getattr(args, "model", None),
-        "translator": getattr(args, "translator", None),
-        "translator_kwargs": parsed_translator_kwargs,
-        "system_prompt": getattr(args, "system_prompt", ""),
-        "sampling": {
-            "max_tokens": getattr(args, "max_tokens", None),
-            "temperature": getattr(args, "temperature", None),
-            "top_p": getattr(args, "top_p", None),
-            "seed": getattr(args, "seed", None),
-        },
-        "prompt_fn": getattr(args, "prompt_fn", None),
-        "prompt_kwargs": parsed_prompt_kwargs,
         "shard": getattr(args, "shard", None),
-        "tensor_parallel_size": getattr(args, "tensor_parallel_size", 1),
-        "prompt_template": None if getattr(args, "prompt_fn", None) else USER_TEMPLATE,
-        "dataset": {
-            "name": DATASET_NAME,
-            "config": DEFAULT_CONFIG,
-            "split": DEFAULT_SPLIT,
-            "limit": getattr(args, "limit", None),
-        },
         "num_directions": len(directions),
     }
+
+    if phase == "translate":
+        from bouquet_eval.data import DATASET_NAME, DEFAULT_CONFIG, DEFAULT_SPLIT
+        from bouquet_eval.prompt import USER_TEMPLATE
+
+        parsed_translator_kwargs = None
+        if getattr(args, "translator_kwargs", None):
+            try:
+                parsed_translator_kwargs = json.loads(args.translator_kwargs)
+            except json.JSONDecodeError:
+                parsed_translator_kwargs = args.translator_kwargs
+        parsed_prompt_kwargs = None
+        if getattr(args, "prompt_kwargs", None):
+            try:
+                parsed_prompt_kwargs = json.loads(args.prompt_kwargs)
+            except json.JSONDecodeError:
+                parsed_prompt_kwargs = args.prompt_kwargs
+
+        entry.update({
+            "backend": getattr(args, "backend", None),
+            "model": getattr(args, "model", None),
+            "translator": getattr(args, "translator", None),
+            "translator_kwargs": parsed_translator_kwargs,
+            "system_prompt": getattr(args, "system_prompt", ""),
+            "sampling": {
+                "max_tokens": getattr(args, "max_tokens", None),
+                "temperature": getattr(args, "temperature", None),
+                "top_p": getattr(args, "top_p", None),
+                "seed": getattr(args, "seed", None),
+            },
+            "prompt_fn": getattr(args, "prompt_fn", None),
+            "prompt_kwargs": parsed_prompt_kwargs,
+            "tensor_parallel_size": getattr(args, "tensor_parallel_size", 1),
+            "prompt_template": None if getattr(args, "prompt_fn", None) else USER_TEMPLATE,
+            "dataset": {
+                "name": DATASET_NAME,
+                "config": DEFAULT_CONFIG,
+                "split": DEFAULT_SPLIT,
+                "limit": getattr(args, "limit", None),
+            },
+        })
+    else:  # phase == "score"
+        metrics = [m.strip() for m in getattr(args, "metrics", "").split(",") if m.strip()]
+        uses_metricx = "metricx" in metrics
+        entry.update({
+            "metrics": metrics,
+            "metricx_model": getattr(args, "metricx_model", None) if uses_metricx else None,
+            "metricx_device": getattr(args, "metricx_device", None) if uses_metricx else None,
+            "metricx_qe": bool(getattr(args, "metricx_qe", False)) if uses_metricx else None,
+        })
+
     path = output_dir / "manifest.json"
     history: list[dict] = []
     if path.exists():
@@ -439,7 +473,7 @@ def _do_translate(args) -> list[tuple[str, str]]:
 
     translator = _build_translator(args)
     prompt_fn = _build_prompt_fn(args)
-    _write_manifest(args, output_dir, directions)
+    _write_manifest(args, output_dir, directions, phase="translate")
     run_translation(
         translator=translator,
         directions=todo,
@@ -541,6 +575,11 @@ def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
             rows.append(r)
     if not rows:
         raise SystemExit("No rows to score (translation JSONL files missing for to-do directions).")
+
+    # Record what scoring config produced these per-direction parquets, so a
+    # leaderboard reviewer can verify the numbers came from the metric model
+    # / metric set they expect.
+    _write_manifest(args, output_dir, todo, phase="score")
 
     df = pd.DataFrame(rows)
     logger.info(

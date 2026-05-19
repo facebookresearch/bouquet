@@ -1,15 +1,15 @@
 # bouquet-eval
 
-A small, opinionated pipeline for reproducing **[BOUQuET](https://huggingface.co/datasets/facebook/bouquet)** machine-translation benchmark numbers and adding new models to the leaderboard.
+A small, opinionated pipeline for reproducing **[BOUQuET](https://huggingface.co/datasets/facebook/bouquet)** machine-translation benchmark numbers and adding new models to the [leaderboard](https://huggingface.co/spaces/facebook/bouquet).
 
 It is intentionally minimal:
 
 - One dataset (`facebook/bouquet`, `benchmark_sentence_level`).
 - One inference path (single-turn chat) with two backends: **vLLM** (offline, in-process) or any **OpenAI-compatible HTTP** endpoint.
 - Three metrics: **ChrF++**, **MetricX-24**, **GlotLID**.
-- Single-node only — no clusters, no Slurm, no Ray.
+- No orchestration: the CLI never spawns processes itself. Multi-GPU / multi-node parallelism is user-driven via `--shard I/N` plus a shell loop (or Slurm `srun`, k8s indexed jobs, etc.) — see *Run all directions on an 8-GPU node* below.
 
-If you need RAG prompts, custom architectures, multi-turn agents, BLEURT/COMET/BLASER/SONAR, or distributed launchers, look elsewhere — this is not the project for that.
+The pipeline is intended to be hackable to allow evaluating custom translation systems or prompt functions (see the *Custom translators* section).
 
 ---
 
@@ -152,11 +152,15 @@ Each translation JSONL row contains: `src_lang`, `tgt_lang`, `src_text`, `ref_te
 
 ## Adding a new model to the leaderboard
 
-1. Run `bouquet-eval run --backend vllm --model <repo> --all --output-dir runs/<name>/`.
-2. Open a PR against the leaderboard repo with `runs/<name>/scores.csv` and `runs/<name>/manifest.json` attached and the exact CLI command in the description.
-3. We will rerun the published baseline on identical hardware to spot-check before merging.
+1. Generate translations + scores. For a single GPU this is one command:
+   ```bash
+   bouquet-eval run --backend vllm --model <repo> --all --output-dir runs/<name>/
+   ```
+   For an 8-GPU node, use the shell-loop + shard pattern from *Run all directions on an 8-GPU node* above (one process per GPU, then `bouquet-eval aggregate --output-dir runs/<name>/`).
+2. Open a PR against the [leaderboard repo](https://huggingface.co/spaces/facebook/bouquet) with `runs/<name>/scores.csv` and `runs/<name>/manifest.json` attached and the exact CLI commands in the description.
+3. We might decide to rerun the published baseline on identical hardware to spot-check before merging.
 
-The `manifest.json` written to every output dir records: `bouquet_eval` version, full `argv`, backend / model / translator spec / sampling params / system prompt, the verbatim prompt template, the dataset config, and the number of directions. Resumed runs append a new entry rather than overwrite, so the manifest preserves the full history.
+The `manifest.json` written to every output dir records: `bouquet_eval` version, full `argv`, backend / model / translator spec / sampling params / system prompt, the verbatim prompt template, the dataset config, and the number of directions. Resumed runs (and individual shards) append a new entry rather than overwrite, so the manifest preserves the full history of what produced the outputs.
 
 ---
 
@@ -289,7 +293,7 @@ run_translation(
 ## Metrics
 
 - **ChrF++** (sacrebleu, `word_order=2`): per-sentence character n-gram F-score. Range `[0, 100]`.
-- **MetricX-24-hybrid-xl** (default `google/metricx-24-hybrid-large-v2p6`): a learned regression metric. Lower is better; range `[0, 25]`. By default uses both source and reference; pass `--metricx-qe` for reference-free.
+- **MetricX-24-hybrid-xl** (default `google/metricx-24-hybrid-xl-v2p6`): a learned regression metric. Lower is better; range `[0, 25]`. By default uses both source and reference; pass `--metricx-qe` for reference-free.
 - **GlotLID** (`cis-lmu/glotlid`): probability that the FastText LID model assigns the *expected* target language to the hypothesis. A small remap table aligns BOUQuET codes (e.g. `cmn_Hans`) to GlotLID's label space (e.g. `cmn_Hani`).
 
 ---
