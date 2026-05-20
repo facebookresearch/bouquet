@@ -113,6 +113,7 @@ class VllmChatTranslator:
         initial_backoff: float = 10.0,
         deterministic: bool = False,
         extra_llm_args: dict | None = None,
+        chat_template_kwargs: dict | None = None,
     ) -> None:
         from vllm import LLM, SamplingParams  # heavy import, lazy
 
@@ -122,6 +123,10 @@ class VllmChatTranslator:
 
         self._SamplingParams = SamplingParams
         self.system_prompt = system_prompt
+        # Forwarded verbatim to ``LLM.chat(...)`` -> ``apply_chat_template``.
+        # Use this to flip model-specific template switches, e.g. Qwen3's
+        # ``{"enable_thinking": False}`` to disable reasoning output.
+        self.chat_template_kwargs = chat_template_kwargs
         if dtype not in {"auto", "half", "float16", "bfloat16", "float", "float32"}:
             dtype = "auto"
         kwargs: dict[str, Any] = dict(
@@ -188,7 +193,13 @@ class VllmChatTranslator:
                 msgs.append({"role": "system", "content": self.system_prompt})
             msgs.append({"role": "user", "content": p})
             conversations.append(msgs)
-        outputs = self.llm.chat(conversations, sampling_params=self.sampling_params, use_tqdm=False)
+        chat_kwargs: dict[str, Any] = {
+            "sampling_params": self.sampling_params,
+            "use_tqdm": False,
+        }
+        if self.chat_template_kwargs:
+            chat_kwargs["chat_template_kwargs"] = self.chat_template_kwargs
+        outputs = self.llm.chat(conversations, **chat_kwargs)
         return [o.outputs[0].text.strip() for o in outputs]
 
 

@@ -147,6 +147,17 @@ def _add_translate_args(p: argparse.ArgumentParser) -> None:
         help="vLLM: disable prefix caching, CUDA graphs, chunked prefill and "
         "the custom NCCL all-reduce for tighter run-to-run reproducibility (slower).",
     )
+    p.add_argument(
+        "--enable-thinking",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="vLLM: forward {'enable_thinking': bool} as chat_template_kwargs. "
+        "Default False to suppress <think>...</think> output from Qwen3-style "
+        "models (which would otherwise eat the --max-tokens budget and leak "
+        "the chain-of-thought into the scored mt_text). Pass --enable-thinking "
+        "to re-enable reasoning. Silently ignored by templates that don't "
+        "reference this variable.",
+    )
     # openai-specific
     p.add_argument("--base-url", default=None)
     p.add_argument("--api-key-env", default="OPENAI_API_KEY")
@@ -215,9 +226,7 @@ def _parse_shard(spec: str) -> tuple[int, int]:
         i_str, n_str = spec.split("/", 1)
         i, n = int(i_str), int(n_str)
     except (ValueError, AttributeError) as e:
-        raise SystemExit(
-            f"--shard must be of the form 'I/N' (e.g. '0/8'), got {spec!r}."
-        ) from e
+        raise SystemExit(f"--shard must be of the form 'I/N' (e.g. '0/8'), got {spec!r}.") from e
     if n < 1 or not (0 <= i < n):
         raise SystemExit(f"--shard 'I/N' must satisfy 1 <= N and 0 <= I < N, got {spec!r}.")
     return i, n
@@ -250,9 +259,7 @@ def _resolve_directions_for_translate(args) -> list[tuple[str, str]]:
     else:
         if not args.all and not args.src_lang and not args.tgt_lang:
             raise SystemExit("Specify --all, --directions, --src-lang, or --tgt-lang.")
-        directions = list(
-            select_directions(src_filter=args.src_lang, tgt_filter=args.tgt_lang)
-        )
+        directions = list(select_directions(src_filter=args.src_lang, tgt_filter=args.tgt_lang))
     return _apply_shard(directions, getattr(args, "shard", None))
 
 
@@ -284,7 +291,8 @@ def _resolve_directions_for_score(args, output_dir: Path) -> list[tuple[str, str
         src_set = set(args.src_lang) if args.src_lang else None
         tgt_set = set(args.tgt_lang) if args.tgt_lang else None
         directions = [
-            (s, t) for s, t in on_disk
+            (s, t)
+            for s, t in on_disk
             if (src_set is None or s in src_set) and (tgt_set is None or t in tgt_set)
         ]
     else:
@@ -335,6 +343,7 @@ def _build_translator(args):
             max_model_len=args.max_model_len,
             gpu_memory_utilization=args.gpu_memory_utilization,
             deterministic=args.deterministic,
+            chat_template_kwargs={"enable_thinking": bool(args.enable_thinking)},
             **common,
         )
     return make_translator(
@@ -405,38 +414,43 @@ def _write_manifest(
             except json.JSONDecodeError:
                 parsed_prompt_kwargs = args.prompt_kwargs
 
-        entry.update({
-            "backend": getattr(args, "backend", None),
-            "model": getattr(args, "model", None),
-            "translator": getattr(args, "translator", None),
-            "translator_kwargs": parsed_translator_kwargs,
-            "system_prompt": getattr(args, "system_prompt", ""),
-            "sampling": {
-                "max_tokens": getattr(args, "max_tokens", None),
-                "temperature": getattr(args, "temperature", None),
-                "top_p": getattr(args, "top_p", None),
-                "seed": getattr(args, "seed", None),
-            },
-            "prompt_fn": getattr(args, "prompt_fn", None),
-            "prompt_kwargs": parsed_prompt_kwargs,
-            "tensor_parallel_size": getattr(args, "tensor_parallel_size", 1),
-            "prompt_template": None if getattr(args, "prompt_fn", None) else USER_TEMPLATE,
-            "dataset": {
-                "name": DATASET_NAME,
-                "config": DEFAULT_CONFIG,
-                "split": DEFAULT_SPLIT,
-                "limit": getattr(args, "limit", None),
-            },
-        })
+        entry.update(
+            {
+                "backend": getattr(args, "backend", None),
+                "model": getattr(args, "model", None),
+                "translator": getattr(args, "translator", None),
+                "translator_kwargs": parsed_translator_kwargs,
+                "system_prompt": getattr(args, "system_prompt", ""),
+                "sampling": {
+                    "max_tokens": getattr(args, "max_tokens", None),
+                    "temperature": getattr(args, "temperature", None),
+                    "top_p": getattr(args, "top_p", None),
+                    "seed": getattr(args, "seed", None),
+                },
+                "prompt_fn": getattr(args, "prompt_fn", None),
+                "prompt_kwargs": parsed_prompt_kwargs,
+                "tensor_parallel_size": getattr(args, "tensor_parallel_size", 1),
+                "enable_thinking": getattr(args, "enable_thinking", None),
+                "prompt_template": None if getattr(args, "prompt_fn", None) else USER_TEMPLATE,
+                "dataset": {
+                    "name": DATASET_NAME,
+                    "config": DEFAULT_CONFIG,
+                    "split": DEFAULT_SPLIT,
+                    "limit": getattr(args, "limit", None),
+                },
+            }
+        )
     else:  # phase == "score"
         metrics = [m.strip() for m in getattr(args, "metrics", "").split(",") if m.strip()]
         uses_metricx = "metricx" in metrics
-        entry.update({
-            "metrics": metrics,
-            "metricx_model": getattr(args, "metricx_model", None) if uses_metricx else None,
-            "metricx_device": getattr(args, "metricx_device", None) if uses_metricx else None,
-            "metricx_qe": bool(getattr(args, "metricx_qe", False)) if uses_metricx else None,
-        })
+        entry.update(
+            {
+                "metrics": metrics,
+                "metricx_model": getattr(args, "metricx_model", None) if uses_metricx else None,
+                "metricx_device": getattr(args, "metricx_device", None) if uses_metricx else None,
+                "metricx_qe": bool(getattr(args, "metricx_qe", False)) if uses_metricx else None,
+            }
+        )
 
     path = output_dir / "manifest.json"
     history: list[dict] = []
@@ -584,7 +598,9 @@ def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
     df = pd.DataFrame(rows)
     logger.info(
         "Scoring %d row(s) across %d direction(s) with metrics=%s",
-        len(df), df["__direction"].nunique(), sorted(metrics),
+        len(df),
+        df["__direction"].nunique(),
+        sorted(metrics),
     )
 
     if "chrf" in metrics:
@@ -643,6 +659,8 @@ def _do_aggregate_from_dir(output_dir: Path) -> None:
     """Concatenate per-direction ``*.scored.parquet`` files into the final outputs."""
     import pandas as pd
 
+    print(f"\n=== Aggregation for {output_dir}")
+
     files = sorted(output_dir.glob("*-*.scored.parquet"))
     if not files:
         raise SystemExit(f"No per-direction scored parquets found in {output_dir}.")
@@ -659,6 +677,9 @@ def _do_aggregate_from_dir(output_dir: Path) -> None:
     out_csv = output_dir / "scores.csv"
     summary.to_csv(out_csv, index=False)
     logger.info("Wrote per-direction scores to %s", out_csv)
+
+    print(f"  Total rows: {len(df)}")
+    print(f"  Directions: {len(summary)}")
 
     full_parquet = output_dir / "scored_rows.parquet"
     df.to_parquet(full_parquet, index=False)
