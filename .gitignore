@@ -21,4 +21,3 @@ runs/
 
 # env
 .venv/
-uv.lock
