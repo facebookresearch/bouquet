@@ -164,6 +164,40 @@ The `manifest.json` written to every output dir records: `bouquet_eval` version,
 
 ---
 
+### Option D: built-in adapters for HF encoder-decoder MT models
+
+For convenience, `bouquet_eval.translators.hf_seq2seq` ships three opt-in
+adapters that wrap Hugging Face `transformers` seq2seq models behind the
+`Translator` Protocol. They are not registered as `--backend` values - load
+them via `--translator` like any other custom translator:
+
+```bash
+# NLLB-200 (sets tokenizer.src_lang + forced_bos_token_id)
+bouquet-eval run \
+    --translator bouquet_eval.translators.hf_seq2seq:NLLBTranslator \
+    --translator-kwargs '{"model":"facebook/nllb-200-3.3B","num_beams":5}' \
+    --prompt-fn bouquet_eval.translators.hf_seq2seq:nllb_prompt \
+    --all --output-dir runs/nllb-200-3.3B/
+
+# MADLAD-400 (prepends "<2xx>" target-language token)
+bouquet-eval run \
+    --translator bouquet_eval.translators.hf_seq2seq:MadladTranslator \
+    --translator-kwargs '{"model":"google/madlad400-10b-mt"}' \
+    --prompt-fn bouquet_eval.translators.hf_seq2seq:madlad_prompt \
+    --all --output-dir runs/madlad400-10b-mt/
+
+# Aya-101 (instruction-tuned mT5-XXL; uses the default prompt fn)
+bouquet-eval run \
+    --translator bouquet_eval.translators.hf_seq2seq:AyaTranslator \
+    --translator-kwargs '{"model":"CohereForAI/aya-101"}' \
+    --all --output-dir runs/aya-101/
+```
+
+The two `_BOUQUET_TO_*` mapping tables in `hf_seq2seq.py` are stubs - fill them
+in before publishing leaderboard numbers, since BOUQuET, NLLB-200, and MADLAD
+each use slightly different language-code conventions. See the module docstring
+for details.
+
 ## Custom translators (programmatic)
 
 `bouquet-eval` ships with two translator backends but the runner is happy with **any object** that implements:
