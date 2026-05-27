@@ -1,6 +1,6 @@
 # bouquet-eval
 
-A small, opinionated pipeline for reproducing **[BOUQuET](https://huggingface.co/datasets/facebook/bouquet)** machine-translation benchmark numbers and adding new models to the [leaderboard](https://huggingface.co/spaces/facebook/bouquet).
+A small pipeline for reproducing **[BOUQuET](https://huggingface.co/datasets/facebook/bouquet)** machine-translation benchmark numbers and adding new models to the [leaderboard](https://huggingface.co/spaces/facebook/bouquet).
 
 It is intentionally minimal:
 
@@ -186,6 +186,7 @@ The `manifest.json` written to every output dir records: `bouquet_eval` version,
 
 ---
 
+
 ## Custom translators (programmatic)
 
 `bouquet-eval` ships with two translator backends but the runner is happy with **any object** that implements:
@@ -238,6 +239,37 @@ Skip translation entirely and feed pre-existing translations to the scorer. Writ
 then run `bouquet-eval score --output-dir runs/mine/`.
 
 > **Reproducibility note.** If you customize the prompt or sampling, your scores are no longer directly comparable to leaderboard entries. Custom translators / prompt fns are responsible for documenting their differences in their `manifest.json` (the CLI records `--translator`, `--translator-kwargs`, `--prompt-fn`, `--prompt-kwargs` automatically).
+
+### Option D: built-in adapters for HF encoder-decoder MT models
+
+For convenience, `bouquet_eval.translators.hf_seq2seq` ships three opt-in
+adapters that wrap Hugging Face `transformers` seq2seq models behind the
+`Translator` Protocol. They are not registered as `--backend` values - load
+them via `--translator` like any other custom translator:
+
+```bash
+# NLLB-200 (sets tokenizer.src_lang + forced_bos_token_id)
+bouquet-eval run \
+    --translator bouquet_eval.translators.hf_seq2seq:NLLBTranslator \
+    --translator-kwargs '{"model":"facebook/nllb-200-3.3B","num_beams":5}' \
+    --prompt-fn bouquet_eval.translators.hf_seq2seq:nllb_prompt \
+    --all --output-dir runs/nllb-200-3.3B/
+
+# MADLAD-400 (prepends "<2xx>" target-language token)
+bouquet-eval run \
+    --translator bouquet_eval.translators.hf_seq2seq:MadladTranslator \
+    --translator-kwargs '{"model":"google/madlad400-10b-mt"}' \
+    --prompt-fn bouquet_eval.translators.hf_seq2seq:madlad_prompt \
+    --all --output-dir runs/madlad400-10b-mt/
+
+# Aya-101 (instruction-tuned mT5-XXL; uses the default prompt fn)
+bouquet-eval run \
+    --translator bouquet_eval.translators.hf_seq2seq:AyaTranslator \
+    --translator-kwargs '{"model":"CohereForAI/aya-101"}' \
+    --all --output-dir runs/aya-101/
+```
+
+See the module docstring for details.
 
 ---
 
@@ -317,6 +349,7 @@ run_translation(
 - **ChrF++** (sacrebleu, `word_order=2`): per-sentence character n-gram F-score. Range `[0, 100]`.
 - **MetricX-24-hybrid-xl** (default `google/metricx-24-hybrid-xl-v2p6`): a learned regression metric. Lower is better; range `[0, 25]`. By default uses both source and reference; pass `--metricx-qe` for reference-free.
 - **GlotLID** (`cis-lmu/glotlid`): probability that the FastText LID model assigns the *expected* target language to the hypothesis. A small remap table aligns BOUQuET codes (e.g. `cmn_Hans`) to GlotLID's label space (e.g. `cmn_Hani`).
+- **GlotLID × MetricX** (`glotlid_x_metricx`): a composite that `aggregate` computes from the two metrics as `glotlid_score * (1 - sqrt(metricx / 25))`. The rescaling maps a perfect MetricX of 0 to 1 and the worst of 25 to 0 (while compressing the high-error tail), so the product lives in `[0, 1]` and rewards both correct target-language ID and high translation quality. Only emitted when both `glotlid_score` and `metricx` are present.
 
 ---
 
@@ -328,15 +361,19 @@ src/bouquet_eval/
 ├── data.py           # HF dataset loader + direction enumeration
 ├── prompt.py         # zero-shot translation template + lang-name table
 ├── translate.py      # VllmChatTranslator + OpenAIChatTranslator
+├── runner.py         # translate / score / aggregate orchestration
 ├── io.py             # atomic per-direction writes + resume
-└── metrics/
-    ├── chrf.py
-    ├── metricx.py
-    └── glotlid.py
+├── utils.py          # shared helpers (token-budget batching)
+├── metrics/
+│   ├── chrf.py
+│   ├── metricx.py
+│   └── glotlid.py
+└── translators/
+    └── hf_seq2seq.py # opt-in HF seq2seq adapters (NLLB / MADLAD / Aya)
 tests/
 ```
 
-Total ~1.1K lines of Python. Heavy imports (vllm, torch, transformers) are lazy so `bouquet-eval --help` works on a CPU-only login node.
+Heavy imports (vllm, torch, transformers) are lazy so `bouquet-eval --help` works on a CPU-only login node.
 
 ---
 

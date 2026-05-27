@@ -4,7 +4,9 @@ from bouquet_eval.io import direction_path, is_complete, read_jsonl, write_jsonl
 
 
 def test_direction_path():
-    assert direction_path("/tmp/x", "eng_Latn", "fra_Latn") == Path("/tmp/x/eng_Latn-fra_Latn.jsonl")
+    assert direction_path("/tmp/x", "eng_Latn", "fra_Latn") == Path(
+        "/tmp/x/eng_Latn-fra_Latn.jsonl"
+    )
 
 
 def test_write_and_read_roundtrip(tmp_path):
@@ -55,6 +57,7 @@ def test_atomic_write_no_partial_file_on_failure(tmp_path, monkeypatch):
     # And no leftover .tmp files in the dir (best-effort cleanup).
     assert not list(tmp_path.glob("*.tmp"))
 
+
 def test_is_complete_validates_only_first_and_last(tmp_path):
     """Speed optimization: middle lines are trusted (writer is atomic).
 
@@ -63,11 +66,7 @@ def test_is_complete_validates_only_first_and_last(tmp_path):
     skip ~1M json.loads on large benchmark runs.
     """
     p = tmp_path / "mixed.jsonl"
-    p.write_text(
-        '{"good": "first"}\n'
-        'this line is not json at all\n'
-        '{"good": "last"}\n'
-    )
+    p.write_text('{"good": "first"}\nthis line is not json at all\n{"good": "last"}\n')
     assert is_complete(p)
     assert is_complete(p, expected_rows=3)
 
@@ -84,4 +83,3 @@ def test_is_complete_single_valid_line(tmp_path):
     p.write_text('{"only": 1}\n')
     assert is_complete(p)
     assert is_complete(p, expected_rows=1)
-

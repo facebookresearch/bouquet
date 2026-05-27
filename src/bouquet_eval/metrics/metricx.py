@@ -15,43 +15,15 @@ to run in bf16). The model emits the quality score as the logit at vocab id
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
 
-
-def _create_token_budget_batches(
-    prompts: list[str],
-    tokenizer,
-    max_batch_tokens: int,
-    max_length: int,
-) -> List[List[Tuple[int, str, int]]]:
-    """Pack prompts into batches respecting ``num_samples * max_len <= budget``."""
-    indexed: list[tuple[int, str, int]] = []
-    for i, p in enumerate(prompts):
-        toks = tokenizer.encode(p, add_special_tokens=True, truncation=False)
-        indexed.append((i, p, min(len(toks), max_length)))
-    indexed.sort(key=lambda x: x[2])
-
-    batches: list[list[tuple[int, str, int]]] = []
-    cur: list[tuple[int, str, int]] = []
-    cur_max = 0
-    for idx, prompt, length in indexed:
-        new_max = max(cur_max, length)
-        if cur and (len(cur) + 1) * new_max > max_batch_tokens:
-            batches.append(cur)
-            cur = []
-            new_max = length
-        cur.append((idx, prompt, length))
-        cur_max = new_max
-    if cur:
-        batches.append(cur)
-    return batches
+from ..utils import create_token_budget_batches
 
 
 def _build_prompts(
     translations: list[str],
-    sources: Optional[list[str]],
-    references: Optional[list[str]],
-    qe: Optional[bool],
+    sources: list[str] | None,
+    references: list[str] | None,
+    qe: bool | None,
     style23: bool,
 ) -> list[str]:
     n = len(translations)
@@ -79,14 +51,14 @@ def _build_prompts(
 class MetricXConfig:
     model_name: str = "google/metricx-24-hybrid-xl-v2p6"
     #  "google/metricx-24-hybrid-large-v2p6"is faster, but we go for full reproducibility
-    tokenizer_name: Optional[str] = "google/mt5-xl"
-    qe: Optional[bool] = None  # None => auto from model name; True => QE-only
-    style23: Optional[bool] = None
+    tokenizer_name: str | None = "google/mt5-xl"
+    qe: bool | None = None  # None => auto from model name; True => QE-only
+    style23: bool | None = None
     device: str = "cuda"
     max_length: int = 3072
     max_batch_tokens: int = 16 * 3072
 
-    def resolve(self) -> "MetricXConfig":
+    def resolve(self) -> MetricXConfig:
         if self.qe is None and "-QE-" in self.model_name:
             self.qe = True
         if self.style23 is None:
@@ -129,8 +101,8 @@ class MetricXScorer:
     def score(
         self,
         translations: list[str],
-        sources: Optional[list[str]] = None,
-        references: Optional[list[str]] = None,
+        sources: list[str] | None = None,
+        references: list[str] | None = None,
         progress_bar: bool = False,
     ) -> list[float]:
         from tqdm.auto import trange
@@ -140,8 +112,8 @@ class MetricXScorer:
         prompts = _build_prompts(
             translations, sources, references, qe=cfg.qe, style23=bool(cfg.style23)
         )
-        results: list[Optional[float]] = [None] * len(prompts)
-        batches = _create_token_budget_batches(
+        results: list[float | None] = [None] * len(prompts)
+        batches = create_token_budget_batches(
             prompts, self.tokenizer, cfg.max_batch_tokens, cfg.max_length
         )
         itr = trange(len(batches), desc="metricx") if progress_bar else range(len(batches))

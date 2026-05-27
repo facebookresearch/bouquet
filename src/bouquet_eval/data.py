@@ -80,8 +80,7 @@ def load_direction(
         return []
     sub = ds.select(indices)
     return [
-        Pair(src_text=s, tgt_text=t)
-        for s, t in zip(sub["src_text"], sub["tgt_text"], strict=True)
+        Pair(src_text=s, tgt_text=t) for s, t in zip(sub["src_text"], sub["tgt_text"], strict=True)
     ]
 
 

@@ -13,4 +13,3 @@ def score_chrfpp(translations: list[str], references: list[str]) -> list[float]:
 
     scorer = CHRF(word_order=2)
     return [scorer.sentence_score(mt, [ref]).score for mt, ref in zip(translations, references)]
-

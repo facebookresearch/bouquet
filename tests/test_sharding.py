@@ -75,10 +75,14 @@ def _stub_select_directions(directions):
             return iter([d for d in explicit if d in avail])
         src = set(src_filter) if src_filter else None
         tgt = set(tgt_filter) if tgt_filter else None
-        return iter([
-            (s, t) for s, t in directions
-            if (src is None or s in src) and (tgt is None or t in tgt)
-        ])
+        return iter(
+            [
+                (s, t)
+                for s, t in directions
+                if (src is None or s in src) and (tgt is None or t in tgt)
+            ]
+        )
+
     return _fake
 
 
@@ -124,8 +128,13 @@ def _scoring_workspace(tmp_path):
     directions = [("eng_Latn", "fra_Latn"), ("eng_Latn", "deu_Latn"), ("eng_Latn", "spa_Latn")]
     for s, t in directions:
         rows = [
-            {"src_lang": s, "tgt_lang": t, "src_text": f"src-{t}-{i}",
-             "ref_text": f"ref-{t}-{i}", "mt_text": f"mt-{t}-{i}"}
+            {
+                "src_lang": s,
+                "tgt_lang": t,
+                "src_text": f"src-{t}-{i}",
+                "ref_text": f"ref-{t}-{i}",
+                "mt_text": f"mt-{t}-{i}",
+            }
             for i in range(4)
         ]
         _write_jsonl(tmp_path / f"{s}-{t}.jsonl", rows)
@@ -137,16 +146,21 @@ def test_score_chrf_only_writes_per_direction_parquet(_scoring_workspace):
     output_dir, directions = _scoring_workspace
     from bouquet_eval.cli import main
 
-    rc = main([
-        "score",
-        "--output-dir", str(output_dir),
-        "--metrics", "chrf",
-        # --shard absent -> auto-aggregate at end
-    ])
+    rc = main(
+        [
+            "score",
+            "--output-dir",
+            str(output_dir),
+            "--metrics",
+            "chrf",
+            # --shard absent -> auto-aggregate at end
+        ]
+    )
     assert rc == 0
 
     # Per-direction parquets exist with chrfpp column.
     import pandas as pd
+
     for s, t in directions:
         p = _scored_path(output_dir, s, t)
         assert p.exists(), p
@@ -169,10 +183,17 @@ def test_score_shard_disjointness_and_resume(_scoring_workspace):
 
     # First shard (0/2): two directions out of three -> [eng-deu, eng-spa]
     # given the on-disk sorted order is [eng-deu, eng-fra, eng-spa] and 0::2.
-    rc0 = main([
-        "score", "--output-dir", str(output_dir),
-        "--metrics", "chrf", "--shard", "0/2",
-    ])
+    rc0 = main(
+        [
+            "score",
+            "--output-dir",
+            str(output_dir),
+            "--metrics",
+            "chrf",
+            "--shard",
+            "0/2",
+        ]
+    )
     assert rc0 == 0
 
     # Sharded runs MUST NOT auto-aggregate.
@@ -180,10 +201,17 @@ def test_score_shard_disjointness_and_resume(_scoring_workspace):
     assert not (output_dir / "scored_rows.parquet").exists()
 
     # Second shard (1/2): the remaining direction.
-    rc1 = main([
-        "score", "--output-dir", str(output_dir),
-        "--metrics", "chrf", "--shard", "1/2",
-    ])
+    rc1 = main(
+        [
+            "score",
+            "--output-dir",
+            str(output_dir),
+            "--metrics",
+            "chrf",
+            "--shard",
+            "1/2",
+        ]
+    )
     assert rc1 == 0
 
     # All three directions now have parquets.
@@ -192,10 +220,17 @@ def test_score_shard_disjointness_and_resume(_scoring_workspace):
 
     # Re-running shard 0/2 is a no-op (resume): no failure even though we
     # don't repatch anything heavy.
-    rc_again = main([
-        "score", "--output-dir", str(output_dir),
-        "--metrics", "chrf", "--shard", "0/2",
-    ])
+    rc_again = main(
+        [
+            "score",
+            "--output-dir",
+            str(output_dir),
+            "--metrics",
+            "chrf",
+            "--shard",
+            "0/2",
+        ]
+    )
     assert rc_again == 0
 
 
@@ -216,6 +251,7 @@ def test_aggregate_subcommand(_scoring_workspace):
     assert (output_dir / "scored_rows.parquet").exists()
 
     import pandas as pd
+
     summary = pd.read_csv(output_dir / "scores.csv")
     assert set(zip(summary["src_lang"], summary["tgt_lang"], strict=True)) == set(directions)
     assert "chrfpp" in summary.columns
@@ -233,20 +269,37 @@ def test_score_skips_directions_already_scored(_scoring_workspace, caplog):
     output_dir, directions = _scoring_workspace
     from bouquet_eval.cli import main
 
-    rc = main([
-        "score", "--output-dir", str(output_dir),
-        "--metrics", "chrf", "--shard", "0/1",
-    ])
+    rc = main(
+        [
+            "score",
+            "--output-dir",
+            str(output_dir),
+            "--metrics",
+            "chrf",
+            "--shard",
+            "0/1",
+        ]
+    )
     assert rc == 0
 
     # Make the score path explode if anything actually tries to score again.
-    with patch("bouquet_eval.metrics.chrf.score_chrfpp",
-               side_effect=AssertionError("should not be called on resume")):
-        rc_again = main([
-            "score", "--output-dir", str(output_dir),
-            "--metrics", "chrf", "--shard", "0/1",
-        ])
+    with patch(
+        "bouquet_eval.metrics.chrf.score_chrfpp",
+        side_effect=AssertionError("should not be called on resume"),
+    ):
+        rc_again = main(
+            [
+                "score",
+                "--output-dir",
+                str(output_dir),
+                "--metrics",
+                "chrf",
+                "--shard",
+                "0/1",
+            ]
+        )
     assert rc_again == 0
+
 
 # --------------------- regression: run + --shard ---------------------------- #
 
@@ -279,27 +332,35 @@ def test_run_with_shard_scores_exactly_its_shard(tmp_path):
         "bouquet_eval.translate.make_translator",
         lambda *a, **kw: _EchoTranslator(),
     ):
-        rc = main([
-            "run",
-            "--backend", "vllm", "--model", "fake",
-            "--all",
-            "--shard", "2/4",
-            "--limit", "1",   # tiny: keep CI fast; one sentence per direction
-            "--metrics", "chrf",  # CPU-only
-            "--output-dir", str(out),
-        ])
+        rc = main(
+            [
+                "run",
+                "--backend",
+                "vllm",
+                "--model",
+                "fake",
+                "--all",
+                "--shard",
+                "2/4",
+                "--limit",
+                "1",  # tiny: keep CI fast; one sentence per direction
+                "--metrics",
+                "chrf",  # CPU-only
+                "--output-dir",
+                str(out),
+            ]
+        )
     assert rc == 0
 
     jsonl = sorted(f.stem for f in out.glob("*.jsonl"))
-    scored = sorted(
-        f.name[: -len(".scored.parquet")] for f in out.glob("*.scored.parquet")
-    )
+    scored = sorted(f.name[: -len(".scored.parquet")] for f in out.glob("*.scored.parquet"))
     # Exactly one .scored.parquet for every translated direction. Pre-fix this
     # would be ~len(jsonl) / 4, not equal.
     assert jsonl == scored, (
         f"shard scored {len(scored)} of {len(jsonl)} translated directions; "
         f"missing={sorted(set(jsonl) - set(scored))[:5]}..."
     )
+
 
 # --------------------- score writes a manifest ---------------------------- #
 
@@ -310,10 +371,15 @@ def test_score_writes_score_phase_manifest(_scoring_workspace):
     from bouquet_eval.cli import main
 
     # First score: chrf only -> metricx_* should be null.
-    rc = main([
-        "score", "--output-dir", str(output_dir),
-        "--metrics", "chrf",
-    ])
+    rc = main(
+        [
+            "score",
+            "--output-dir",
+            str(output_dir),
+            "--metrics",
+            "chrf",
+        ]
+    )
     assert rc == 0
 
     history = json.loads((output_dir / "manifest.json").read_text())
@@ -343,13 +409,20 @@ def test_score_manifest_records_metricx_config_when_requested(_scoring_workspace
 
     monkeypatch.setattr("bouquet_eval.metrics.metricx.MetricXScorer", _FakeScorer)
 
-    rc = main([
-        "score", "--output-dir", str(output_dir),
-        "--metrics", "chrf,metricx",
-        "--metricx-model", "google/metricx-24-hybrid-xl-v2p6",
-        "--metricx-device", "cpu",
-        "--metricx-qe",
-    ])
+    rc = main(
+        [
+            "score",
+            "--output-dir",
+            str(output_dir),
+            "--metrics",
+            "chrf,metricx",
+            "--metricx-model",
+            "google/metricx-24-hybrid-xl-v2p6",
+            "--metricx-device",
+            "cpu",
+            "--metricx-qe",
+        ]
+    )
     assert rc == 0
 
     history = json.loads((output_dir / "manifest.json").read_text())
@@ -373,14 +446,25 @@ def test_run_appends_translate_then_score_manifest_entries(tmp_path, monkeypatch
         "bouquet_eval.translate.make_translator",
         lambda *a, **kw: _EchoTranslator(),
     ):
-        rc = main([
-            "run",
-            "--backend", "vllm", "--model", "fake",
-            "--src-lang", "eng_Latn", "--tgt-lang", "fra_Latn",
-            "--limit", "2",
-            "--metrics", "chrf",
-            "--output-dir", str(out),
-        ])
+        rc = main(
+            [
+                "run",
+                "--backend",
+                "vllm",
+                "--model",
+                "fake",
+                "--src-lang",
+                "eng_Latn",
+                "--tgt-lang",
+                "fra_Latn",
+                "--limit",
+                "2",
+                "--metrics",
+                "chrf",
+                "--output-dir",
+                str(out),
+            ]
+        )
     assert rc == 0
 
     history = json.loads((out / "manifest.json").read_text())
