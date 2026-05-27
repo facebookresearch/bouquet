@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
 [project]
 name = "bouquet-eval"
@@ -40,8 +40,8 @@ bouquet-eval = "bouquet_eval.cli:main"
 [project.urls]
 Homepage = "https://huggingface.co/datasets/facebook/bouquet"
 
-[tool.setuptools.packages.find]
-include = ["bouquet_eval*"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/bouquet_eval"]
 
 [tool.ruff]
 line-length = 100

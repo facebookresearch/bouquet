@@ -115,6 +115,19 @@ class VllmChatTranslator:
         extra_llm_args: dict | None = None,
         chat_template_kwargs: dict | None = None,
     ) -> None:
+        # Disable JIT-compiled backends if nvcc is not available — FlashInfer
+        # and DeepGEMM require the CUDA toolkit to compile kernels at runtime.
+        # vLLM gracefully falls back to PyTorch/Triton paths.
+        import shutil
+
+        if not shutil.which("nvcc"):
+            if "VLLM_USE_FLASHINFER_SAMPLER" not in os.environ:
+                logger.warning("nvcc not found; disabling FlashInfer sampler")
+                os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
+            if "VLLM_USE_DEEP_GEMM" not in os.environ:
+                logger.warning("nvcc not found; disabling DeepGEMM kernels")
+                os.environ["VLLM_USE_DEEP_GEMM"] = "0"
+
         from vllm import LLM, SamplingParams  # heavy import, lazy
 
         # Seed Python/numpy/torch up-front, before vLLM does any kernel
