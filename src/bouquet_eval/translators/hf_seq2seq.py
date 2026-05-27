@@ -56,6 +56,8 @@ import logging
 from collections import defaultdict
 from typing import Any
 
+from ..utils import create_token_budget_batches
+
 logger = logging.getLogger(__name__)
 
 
@@ -148,7 +150,7 @@ class _HFSeq2SeqBase:
         device: str = "cuda",
         device_map: str | None = None,
         dtype: str = "bfloat16",
-        batch_size: int = 16,
+        max_batch_tokens: int = 16 * 1024,
         max_new_tokens: int = 512,
         max_input_length: int = 1024,
         num_beams: int = 1,
@@ -182,7 +184,7 @@ class _HFSeq2SeqBase:
         self.model.eval()
 
         self.device = device if device_map is None else next(self.model.parameters()).device
-        self.batch_size = int(batch_size)
+        self.max_batch_tokens = int(max_batch_tokens)
         self.max_new_tokens = int(max_new_tokens)
         self.max_input_length = int(max_input_length)
         self.num_beams = int(num_beams)
@@ -214,9 +216,16 @@ class _HFSeq2SeqBase:
         groups = self._group_indices(prompts)
         with self._torch.inference_mode():
             for group_indices in groups:
-                for start in range(0, len(group_indices), self.batch_size):
-                    chunk = group_indices[start : start + self.batch_size]
-                    batch_prompts = [prompts[i] for i in chunk]
+                group_prompts = [prompts[i] for i in group_indices]
+                batches = create_token_budget_batches(
+                    group_prompts,
+                    self.tokenizer,
+                    self.max_batch_tokens,
+                    self.max_input_length,
+                )
+                for batch in batches:
+                    chunk = [group_indices[it[0]] for it in batch]
+                    batch_prompts = [it[1] for it in batch]
                     source_texts, generate_extra = self._prepare_batch(batch_prompts)
                     enc = self.tokenizer(
                         source_texts,

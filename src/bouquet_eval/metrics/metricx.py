@@ -15,36 +15,9 @@ to run in bf16). The model emits the quality score as the logit at vocab id
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Optional
 
-
-def _create_token_budget_batches(
-    prompts: list[str],
-    tokenizer,
-    max_batch_tokens: int,
-    max_length: int,
-) -> List[List[Tuple[int, str, int]]]:
-    """Pack prompts into batches respecting ``num_samples * max_len <= budget``."""
-    indexed: list[tuple[int, str, int]] = []
-    for i, p in enumerate(prompts):
-        toks = tokenizer.encode(p, add_special_tokens=True, truncation=False)
-        indexed.append((i, p, min(len(toks), max_length)))
-    indexed.sort(key=lambda x: x[2])
-
-    batches: list[list[tuple[int, str, int]]] = []
-    cur: list[tuple[int, str, int]] = []
-    cur_max = 0
-    for idx, prompt, length in indexed:
-        new_max = max(cur_max, length)
-        if cur and (len(cur) + 1) * new_max > max_batch_tokens:
-            batches.append(cur)
-            cur = []
-            new_max = length
-        cur.append((idx, prompt, length))
-        cur_max = new_max
-    if cur:
-        batches.append(cur)
-    return batches
+from ..utils import create_token_budget_batches
 
 
 def _build_prompts(
@@ -141,7 +114,7 @@ class MetricXScorer:
             translations, sources, references, qe=cfg.qe, style23=bool(cfg.style23)
         )
         results: list[Optional[float]] = [None] * len(prompts)
-        batches = _create_token_budget_batches(
+        batches = create_token_budget_batches(
             prompts, self.tokenizer, cfg.max_batch_tokens, cfg.max_length
         )
         itr = trange(len(batches), desc="metricx") if progress_bar else range(len(batches))
