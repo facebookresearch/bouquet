@@ -668,7 +668,20 @@ def _do_aggregate_from_dir(output_dir: Path) -> None:
     parts = [pd.read_parquet(f) for f in files]
     df = pd.concat(parts, ignore_index=True)
 
-    metric_cols = [c for c in ("chrfpp", "metricx", "glotlid_score") if c in df.columns]
+    # Composite metric: glotlid_score * rescaled metricx, where the rescaling
+    # y = 1 - sqrt(x / 25) maps a perfect MetricX of 0 to 1 and the worst
+    # MetricX of 25 to 0, while compressing the high-error tail (reduces
+    # skewness). Result is in [0, 1] and rewards both correct language ID
+    # and high translation quality.
+    if "glotlid_score" in df.columns and "metricx" in df.columns:
+        import numpy as np
+
+        mx = df["metricx"].clip(lower=0.0, upper=25.0)
+        df["glotlid_x_metricx"] = df["glotlid_score"] * (1.0 - np.sqrt(mx / 25.0))
+
+    metric_cols = [
+        c for c in ("chrfpp", "metricx", "glotlid_score", "glotlid_x_metricx") if c in df.columns
+    ]
     summary = (
         df.groupby(["src_lang", "tgt_lang"])[metric_cols].mean().reset_index()
         if metric_cols
