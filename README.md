@@ -15,14 +15,36 @@ The pipeline is intended to be hackable to allow evaluating custom translation s
 
 ## Install
 
+Requires Python ≥ 3.10.
+
+**With pip:**
+
 ```bash
 git clone https://github.com/facebookresearch/bouquet-eval
 cd bouquet-eval
-pip install -e .          # core deps (CPU-friendly, supports OpenAI backend + scoring)
-pip install -e .[vllm]    # add vLLM for local inference (requires a GPU)
+
+python3 -m venv .venv
+source .venv/bin/activate
+
+python3 -m ensurepip --upgrade
+python3 -m pip install -e .          # core deps (CPU-friendly, supports OpenAI backend + scoring)
+python3 -m pip install -e .[vllm]    # add vLLM for local inference (requires a GPU)
 ```
 
-Python ≥ 3.10. A CUDA GPU is required for vLLM inference and for MetricX scoring; ChrF++ and GlotLID run fine on CPU.
+**With [uv](https://docs.astral.sh/uv/) (faster, recommended):**
+
+```bash
+git clone https://github.com/facebookresearch/bouquet-eval
+cd bouquet-eval
+
+# Install uv (if not already installed)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+make install          # core + dev deps (CPU-friendly, supports OpenAI backend + scoring)
+make install-all      # add vLLM for local inference (requires a GPU)
+```
+
+A CUDA GPU is required for vLLM inference and for MetricX scoring; ChrF++ and GlotLID run fine on CPU.
 
 ---
 
@@ -286,7 +308,7 @@ run_translation(
 )
 ```
 
-> The default `LANG_NAMES` table in `bouquet_eval/prompt.py` is intentionally minimal and is **only** consulted by the default `build_prompt`. A custom prompt fn is responsible for whatever language-name lookup it needs.
+> The default `LANG_NAMES` table in `src/bouquet_eval/prompt.py` is intentionally minimal and is **only** consulted by the default `build_prompt`. A custom prompt fn is responsible for whatever language-name lookup it needs.
 
 ---
 
@@ -301,7 +323,7 @@ run_translation(
 ## Project layout
 
 ```
-bouquet_eval/
+src/bouquet_eval/
 ├── cli.py            # argparse entry point: translate / score / run
 ├── data.py           # HF dataset loader + direction enumeration
 ├── prompt.py         # zero-shot translation template + lang-name table
