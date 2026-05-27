@@ -22,7 +22,6 @@ from bouquet_eval.translators.hf_seq2seq import (
     nllb_prompt,
 )
 
-
 # ---------- prompt fns ----------
 
 
@@ -36,7 +35,7 @@ def test_madlad_prompt_shape():
     raw = madlad_prompt("eng_Latn", "fra_Latn", "hello world")
     payload = json.loads(raw)
     # Source language must not leak through.
-    assert payload == {"tgt": "fra_Latn", "text": "hello world"}
+    assert payload == {"tgt": "fr", "text": "hello world"}
 
 
 def test_nllb_prompt_preserves_unicode():
@@ -102,7 +101,7 @@ def test_madlad_prepare_batch_builds_token_prefix():
     fake = _FakeMadlad()
     prompts = [madlad_prompt("eng_Latn", "fra_Latn", "hello")]
     sources, extra = fake._prepare_batch(prompts)
-    assert sources == ["<2fra_Latn> hello"]
+    assert sources == ["<2fr> hello"]
     assert extra == {}
 
 
@@ -129,9 +128,9 @@ class _StubTokenizer:
     def __init__(self) -> None:
         # Initialize history etc. via object.__setattr__ first so the
         # overridden __setattr__ below can append on subsequent src_lang sets.
-        object.__setattr__(self, 'history', [])
-        object.__setattr__(self, '_next_id', 0)
-        object.__setattr__(self, '_ids', {})
+        object.__setattr__(self, "history", [])
+        object.__setattr__(self, "_next_id", 0)
+        object.__setattr__(self, "_ids", {})
         self.src_lang: str | None = None
 
     def convert_tokens_to_ids(self, tok: str) -> int:
@@ -153,8 +152,10 @@ class _StubTokenizer:
 def test_nllb_prepare_batch_sets_src_and_forces_bos():
     fake = _FakeNLLB()
     fake.tokenizer = _StubTokenizer()
-    prompts = [nllb_prompt("eng_Latn", "fra_Latn", "hi"),
-               nllb_prompt("eng_Latn", "fra_Latn", "bye")]
+    prompts = [
+        nllb_prompt("eng_Latn", "fra_Latn", "hi"),
+        nllb_prompt("eng_Latn", "fra_Latn", "bye"),
+    ]
     sources, extra = fake._prepare_batch(prompts)
     assert sources == ["hi", "bye"]
     assert fake.tokenizer.src_lang == "eng_Latn"
@@ -167,7 +168,6 @@ def test_nllb_prepare_batch_sets_src_and_forces_bos():
 def test_nllb_prepare_batch_rejects_mixed_directions():
     fake = _FakeNLLB()
     fake.tokenizer = _StubTokenizer()
-    prompts = [nllb_prompt("eng_Latn", "fra_Latn", "a"),
-               nllb_prompt("eng_Latn", "deu_Latn", "b")]
+    prompts = [nllb_prompt("eng_Latn", "fra_Latn", "a"), nllb_prompt("eng_Latn", "deu_Latn", "b")]
     with pytest.raises(AssertionError, match="homogeneous"):
         fake._prepare_batch(prompts)

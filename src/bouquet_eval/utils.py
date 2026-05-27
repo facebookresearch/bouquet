@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-from typing import List, Tuple
-
 
 def create_token_budget_batches(
     prompts: list[str],
     tokenizer,
     max_batch_tokens: int,
     max_length: int,
-) -> List[List[Tuple[int, str, int]]]:
+) -> list[list[tuple[int, str, int]]]:
     """Pack prompts into batches respecting ``num_samples * max_len <= budget``.
 
     Sorts prompts by tokenized length and packs them greedily so that

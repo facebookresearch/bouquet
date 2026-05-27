@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import sys
-from pathlib import Path
 
 import pytest
 
@@ -19,7 +18,6 @@ from bouquet_eval import (
     load_translator_from_spec,
     run_translation,
 )
-
 
 # ---------- a tiny in-process translator we'll re-use across tests ----------
 

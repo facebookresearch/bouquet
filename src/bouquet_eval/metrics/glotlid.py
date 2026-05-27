@@ -16,7 +16,6 @@ from __future__ import annotations
 import warnings
 from functools import lru_cache
 
-
 # Hand-curated mapping from BOUQuET/FLORES codes to GlotLID labels.
 GLOTLID_REMAP = {
     # These are basically different ways to call the same language

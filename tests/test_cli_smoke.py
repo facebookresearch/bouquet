@@ -7,8 +7,6 @@ the source text. This keeps the test fast and runnable in CI.
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -36,16 +34,24 @@ def test_cli_translate_then_score(tmp_path, monkeypatch):
     with patch("bouquet_eval.translate.make_translator", lambda *a, **kw: _EchoTranslator()):
         from bouquet_eval.cli import main
 
-        rc = main([
-            "-v",
-            "translate",
-            "--backend", "vllm",
-            "--model", "fake",
-            "--src-lang", "eng_Latn",
-            "--tgt-lang", "fra_Latn",
-            "--limit", "3",
-            "--output-dir", str(out_dir),
-        ])
+        rc = main(
+            [
+                "-v",
+                "translate",
+                "--backend",
+                "vllm",
+                "--model",
+                "fake",
+                "--src-lang",
+                "eng_Latn",
+                "--tgt-lang",
+                "fra_Latn",
+                "--limit",
+                "3",
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
         assert rc == 0
 
     direction_file = out_dir / "eng_Latn-fra_Latn.jsonl"
@@ -59,28 +65,42 @@ def test_cli_translate_then_score(tmp_path, monkeypatch):
         assert "ref_text" in r
 
     # Resume: re-running should skip without invoking the translator.
-    with patch("bouquet_eval.translate.make_translator", side_effect=AssertionError("should not be called")):
+    with patch(
+        "bouquet_eval.translate.make_translator", side_effect=AssertionError("should not be called")
+    ):
         from bouquet_eval.cli import main as main2
 
-        rc2 = main2([
-            "translate",
-            "--backend", "vllm",
-            "--model", "fake",
-            "--src-lang", "eng_Latn",
-            "--tgt-lang", "fra_Latn",
-            "--limit", "3",
-            "--output-dir", str(out_dir),
-        ])
+        rc2 = main2(
+            [
+                "translate",
+                "--backend",
+                "vllm",
+                "--model",
+                "fake",
+                "--src-lang",
+                "eng_Latn",
+                "--tgt-lang",
+                "fra_Latn",
+                "--limit",
+                "3",
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
         assert rc2 == 0
 
     # Score with chrf only (no GPU/network).
     from bouquet_eval.cli import main as main3
 
-    rc3 = main3([
-        "score",
-        "--output-dir", str(out_dir),
-        "--metrics", "chrf",
-    ])
+    rc3 = main3(
+        [
+            "score",
+            "--output-dir",
+            str(out_dir),
+            "--metrics",
+            "chrf",
+        ]
+    )
     assert rc3 == 0
     assert (out_dir / "scores.csv").exists()
     assert (out_dir / "scored_rows.parquet").exists()

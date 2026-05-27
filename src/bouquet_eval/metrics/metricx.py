@@ -15,16 +15,15 @@ to run in bf16). The model emits the quality score as the logit at vocab id
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 from ..utils import create_token_budget_batches
 
 
 def _build_prompts(
     translations: list[str],
-    sources: Optional[list[str]],
-    references: Optional[list[str]],
-    qe: Optional[bool],
+    sources: list[str] | None,
+    references: list[str] | None,
+    qe: bool | None,
     style23: bool,
 ) -> list[str]:
     n = len(translations)
@@ -52,14 +51,14 @@ def _build_prompts(
 class MetricXConfig:
     model_name: str = "google/metricx-24-hybrid-xl-v2p6"
     #  "google/metricx-24-hybrid-large-v2p6"is faster, but we go for full reproducibility
-    tokenizer_name: Optional[str] = "google/mt5-xl"
-    qe: Optional[bool] = None  # None => auto from model name; True => QE-only
-    style23: Optional[bool] = None
+    tokenizer_name: str | None = "google/mt5-xl"
+    qe: bool | None = None  # None => auto from model name; True => QE-only
+    style23: bool | None = None
     device: str = "cuda"
     max_length: int = 3072
     max_batch_tokens: int = 16 * 3072
 
-    def resolve(self) -> "MetricXConfig":
+    def resolve(self) -> MetricXConfig:
         if self.qe is None and "-QE-" in self.model_name:
             self.qe = True
         if self.style23 is None:
@@ -102,8 +101,8 @@ class MetricXScorer:
     def score(
         self,
         translations: list[str],
-        sources: Optional[list[str]] = None,
-        references: Optional[list[str]] = None,
+        sources: list[str] | None = None,
+        references: list[str] | None = None,
         progress_bar: bool = False,
     ) -> list[float]:
         from tqdm.auto import trange
@@ -113,7 +112,7 @@ class MetricXScorer:
         prompts = _build_prompts(
             translations, sources, references, qe=cfg.qe, style23=bool(cfg.style23)
         )
-        results: list[Optional[float]] = [None] * len(prompts)
+        results: list[float | None] = [None] * len(prompts)
         batches = create_token_budget_batches(
             prompts, self.tokenizer, cfg.max_batch_tokens, cfg.max_length
         )
