@@ -12,7 +12,7 @@ directly, bypassing the CLI entirely::
 
     class MyTranslator:
         def translate(self, prompts: list[str]) -> list[str]:
-            ...  # whatever the user wants
+            ...  # bare strings, or list[TranslationResult] for extra columns
 
     run_translation(
         translator=MyTranslator(),
@@ -63,6 +63,7 @@ def run_translation(
     from bouquet_eval.data import load_direction
     from bouquet_eval.io import direction_path, is_complete, write_jsonl
     from bouquet_eval.prompt import build_prompts
+    from bouquet_eval.translate import TranslationResult
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -87,22 +88,33 @@ def run_translation(
             logger.warning("[empty] %s-%s -- no rows in dataset", src, tgt)
             continue
         prompts = build_prompts(src, tgt, [p.src_text for p in pairs], prompt_fn=prompt_fn)
-        translations = translator.translate(prompts)
-        if len(translations) != len(prompts):
+        # Translators return either bare strings or TranslationResult instances;
+        # the latter lets backends attach per-row metadata (e.g. Harmony's
+        # analysis-channel reasoning) that we merge into the JSONL row.
+        raw = translator.translate(prompts)
+        if len(raw) != len(prompts):
             raise RuntimeError(
-                f"Translator returned {len(translations)} outputs for "
+                f"Translator returned {len(raw)} outputs for "
                 f"{len(prompts)} prompts on direction {src}-{tgt}."
             )
-        rows = [
-            {
+        results = [
+            r if isinstance(r, TranslationResult) else TranslationResult(text=r) for r in raw
+        ]
+        rows = []
+        for pair, result in zip(pairs, results, strict=True):
+            row = {
                 "src_lang": src,
                 "tgt_lang": tgt,
                 "src_text": pair.src_text,
                 "ref_text": pair.tgt_text,
-                "mt_text": mt,
+                "mt_text": result.text,
             }
-            for pair, mt in zip(pairs, translations, strict=True)
-        ]
+            # Skip the column entirely when empty: an empty dict serializes as
+            # an empty struct, which pyarrow refuses to write to parquet during
+            # aggregation.
+            if result.metadata:
+                row["metadata"] = dict(result.metadata)
+            rows.append(row)
         write_jsonl(direction_path(out, src, tgt), rows)
         translated.append((src, tgt))
         logger.info("[done] %s-%s (%d rows)", src, tgt, len(rows))

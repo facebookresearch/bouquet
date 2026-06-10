@@ -4,10 +4,14 @@
 # LICENSE file in the root directory of this source tree.
 """Translation backends: vLLM (offline) and OpenAI-compatible HTTP.
 
-Both backends expose the same minimal interface ``translate(prompts) -> list[str]``,
-captured by the :class:`Translator` Protocol below. There is no abstract base
-class — duck typing keeps the surface tiny and lets users plug in their own
-translator without subclassing anything.
+Both backends expose the same minimal interface
+``translate(prompts) -> list[str]``, captured by the :class:`Translator`
+Protocol below. There is no abstract base class — duck typing keeps the surface
+tiny and lets users plug in their own translator without subclassing anything.
+
+Translators that want to attach per-row metadata (e.g. chain-of-thought, tool
+calls) may instead return ``list[TranslationResult]``; the runner merges each
+result's ``metadata`` dict into the JSONL row alongside ``mt_text``.
 
 Custom translators are loaded from the CLI via ``--translator pkg.mod:Name``
 which calls :func:`load_translator_from_spec`.
@@ -21,6 +25,7 @@ import os
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
@@ -49,6 +54,21 @@ def seed_everything(seed: int) -> None:
         pass
 
 
+@dataclass
+class TranslationResult:
+    """One translated row, optionally with extra columns to emit alongside ``mt_text``.
+
+    Translators that only produce a translation can keep returning bare strings
+    from :meth:`Translator.translate`. Translators that also want to surface
+    per-row signals (e.g. Harmony's analysis-channel chain-of-thought, tool
+    calls, log-probs) return :class:`TranslationResult` instead; the runner
+    merges each result's ``metadata`` into the output JSONL row.
+    """
+
+    text: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
 @runtime_checkable
 class Translator(Protocol):
     """Public extension point: any object with this method works as a translator.
@@ -56,13 +76,17 @@ class Translator(Protocol):
     Implementations must:
 
     - Accept a list of prompt strings (the rendered user message for each row).
-    - Return a list of translation strings of the same length and order.
+    - Return a list of the same length and order. Each element is either a
+      translation string or a :class:`TranslationResult` carrying the
+      translation plus a per-row metadata dict.
 
     System prompts, sampling parameters, parallelism, etc. are the
     implementation's concern. ``bouquet-eval`` only ever calls ``translate``.
     """
 
-    def translate(self, prompts: list[str]) -> list[str]:  # pragma: no cover - protocol
+    def translate(
+        self, prompts: list[str]
+    ) -> list[str] | list[TranslationResult]:  # pragma: no cover - protocol
         ...
 
 
