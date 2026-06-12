@@ -24,7 +24,7 @@ for i in 0 1 2 3 4 5 6 7; do
     --backend vllm --model "$MODEL" \
     --all --shard $i/8 \
     --output-dir "$OUT" \
-    > "$OUT/shard_$i.log" 2>&1 &
+    2>&1 | sed -u "s/^/[shard $i] /" | tee "$OUT/shard_$i.log" &
 done
 wait
 

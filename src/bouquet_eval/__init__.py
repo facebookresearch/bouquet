@@ -7,6 +7,8 @@
 Public API for programmatic use:
 
 - :class:`Translator` -- the Protocol any translator implementation must satisfy.
+- :class:`TranslationResult` -- optional return type that lets translators
+  attach per-row metadata to the JSONL output.
 - :data:`PromptFn` -- the ``(src_lang, tgt_lang, src_text) -> str`` callable type.
 - :func:`run_translation` -- drive a Translator over a set of directions and
   write per-direction JSONL files (atomic, resumable). Mirrors what the CLI does.
@@ -17,12 +19,13 @@ Public API for programmatic use:
 
 from bouquet_eval.prompt import PromptFn, load_prompt_fn_from_spec
 from bouquet_eval.runner import run_translation
-from bouquet_eval.translate import Translator, load_translator_from_spec
+from bouquet_eval.translate import TranslationResult, Translator, load_translator_from_spec
 
 __version__ = "0.1.0"
 
 __all__ = [
     "PromptFn",
+    "TranslationResult",
     "Translator",
     "load_prompt_fn_from_spec",
     "load_translator_from_spec",
