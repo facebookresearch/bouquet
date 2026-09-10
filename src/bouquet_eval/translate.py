@@ -122,6 +122,15 @@ class VllmChatTranslator:
     graphs, chunked prefill and the custom NCCL all-reduce — see the
     deterministic block below for the rationale per flag. Override or
     extend any of these via ``extra_llm_args``.
+
+    Reasoning models: set ``reasoning_parser`` to any vLLM parser name (e.g.
+    ``"qwen3"``, ``"muse_glimmer"``; see
+    ``ReasoningParserManager.list_registered()``). :meth:`translate` then returns
+    :class:`TranslationResult` with the chain-of-thought in
+    ``metadata["reasoning"]`` and only the answer in ``text``; ``skip_special_tokens``
+    is forced off so framing-token parsers (Harmony/ATEM) work. Tune the reasoning
+    budget via ``chat_template_kwargs`` (e.g. ``{"reasoning_strength": "low"}``).
+    Left unset, behaviour is unchanged (plain strings, default decoding).
     """
 
     def __init__(
@@ -142,6 +151,7 @@ class VllmChatTranslator:
         deterministic: bool = False,
         extra_llm_args: dict | None = None,
         chat_template_kwargs: dict | None = None,
+        reasoning_parser: str | None = None,
     ) -> None:
         # Disable JIT-compiled backends if nvcc is not available — FlashInfer
         # and DeepGEMM require the CUDA toolkit to compile kernels at runtime.
@@ -219,14 +229,65 @@ class VllmChatTranslator:
                 )
                 time.sleep(initial_backoff * (0.5 + random.random()) * 2 ** (1 + attempt))
 
+        # Tokenizer feeds the reasoning parser and the decode fallback.
+        self._tokenizer = self.llm.get_tokenizer()
+
+        # Optional reasoning parser, loaded from vLLM's registry so any
+        # registered parser works without model-specific code.
+        self._reasoning_parser = None
+        self._parser_request = None
+        skip_special_tokens = True
+        if reasoning_parser is not None:
+            from vllm.reasoning import ReasoningParserManager
+
+            try:
+                parser_cls = ReasoningParserManager.get_reasoning_parser(reasoning_parser)
+            except KeyError as exc:
+                raise ValueError(
+                    f"Unknown vLLM reasoning parser {reasoning_parser!r}. Available: "
+                    f"{ReasoningParserManager.list_registered()}"
+                ) from exc
+            self._reasoning_parser = parser_cls(self._tokenizer)
+            self._parser_request = self._make_parser_request()
+            # Framing-token parsers (Harmony/ATEM) need the special tokens kept.
+            skip_special_tokens = False
+
         self.sampling_params = SamplingParams(
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
             seed=seed,
+            skip_special_tokens=skip_special_tokens,
         )
 
-    def translate(self, prompts: list[str]) -> list[str]:
+    def _make_parser_request(self) -> Any:
+        """A minimal ``ChatCompletionRequest`` for the parser (most ignore it)."""
+        for module_path in (
+            "vllm.entrypoints.openai.chat_completion.protocol",
+            "vllm.entrypoints.openai.protocol",
+        ):
+            try:
+                mod = importlib.import_module(module_path)
+                return mod.ChatCompletionRequest(model="offline", messages=[])
+            except Exception:  # pragma: no cover - defensive across vLLM versions
+                continue
+        logger.warning("Could not build a ChatCompletionRequest; parser gets request=None.")
+        return None
+
+    def _split_reasoning(self, text: str) -> tuple[str, str]:
+        """Return ``(answer, reasoning)``, falling back to the raw text on failure
+        or empty content (e.g. truncation) so answers are never dropped."""
+        assert self._reasoning_parser is not None
+        try:
+            reasoning, content = self._reasoning_parser.extract_reasoning(
+                text, self._parser_request
+            )
+        except Exception as exc:
+            logger.warning("reasoning parser failed: %s", exc)
+            return text, ""
+        return (content or text).strip(), (reasoning or "").strip()
+
+    def translate(self, prompts: list[str]) -> list[str] | list[TranslationResult]:
         conversations = []
         for p in prompts:
             msgs: list[dict] = []
@@ -241,7 +302,15 @@ class VllmChatTranslator:
         if self.chat_template_kwargs:
             chat_kwargs["chat_template_kwargs"] = self.chat_template_kwargs
         outputs = self.llm.chat(conversations, **chat_kwargs)
-        return [o.outputs[0].text.strip() for o in outputs]
+        if self._reasoning_parser is None:
+            return [o.outputs[0].text.strip() for o in outputs]
+        results: list[TranslationResult] = []
+        for o in outputs:
+            final_text, reasoning_text = self._split_reasoning(o.outputs[0].text)
+            results.append(
+                TranslationResult(text=final_text, metadata={"reasoning": reasoning_text})
+            )
+        return results
 
 
 class OpenAIChatTranslator:
