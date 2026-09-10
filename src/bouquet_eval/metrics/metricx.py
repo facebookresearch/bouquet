@@ -59,8 +59,8 @@ class MetricXConfig:
     qe: bool | None = None  # None => auto from model name; True => QE-only
     style23: bool | None = None
     device: str = "cuda"
-    max_length: int = 3072
-    max_batch_tokens: int = 16 * 3072
+    max_length: int = 3072  # 700 tokens max bouquet item length x3 (src, ref, mt) + some reserve
+    max_batch_tokens: int = 8 * 3072
 
     def resolve(self) -> MetricXConfig:
         if self.qe is None and "-QE-" in self.model_name:
@@ -142,10 +142,12 @@ class MetricXScorer:
             with torch.inference_mode():
                 if use_autocast:
                     with torch.autocast(device_type="cuda", dtype=model_dtype):
-                        out = self.model(**enc, decoder_input_ids=dec)
+                        out = self.model(**enc, decoder_input_ids=dec, use_cache=False)
                 else:
-                    out = self.model(**enc, decoder_input_ids=dec)
+                    out = self.model(**enc, decoder_input_ids=dec, use_cache=False)
                 scores = torch.clamp(out.logits[:, 0, 250089], 0, 25).to(torch.float32)
             for idx, sc in zip(indices, scores.cpu().numpy()):
                 results[idx] = float(sc)
+            # Free this batch's activations before the next (larger) batch is built
+            del out, scores, enc, dec
         return [r if r is not None else float("nan") for r in results]
