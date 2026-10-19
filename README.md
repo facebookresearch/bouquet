@@ -135,6 +135,11 @@ bouquet-eval score     --output-dir DIR [--shard I/N]
                        [--metrics chrf,metricx,glotlid] [--metricx-model ...]
 bouquet-eval aggregate --output-dir DIR
 bouquet-eval run       (translate args) + (score args) [--shard I/N]
+bouquet-eval meta-score    --output-dir DIR [--metric chrfpp] [--with-ref-only]
+                           [--all | --src-lang ... | --tgt-lang ... | --directions ...] [--shard I/N]
+bouquet-eval metaevaluate  --output-dir DIR [--metric chrfpp]
+bouquet-eval meta-run      (meta-score args; metaevaluates when unsharded)
+bouquet-eval meta-reproduce [--output-dir meta_runs/omt-paper] [--tolerance 0.005]
 ```
 
 Direction selection (any combination):
@@ -344,6 +349,48 @@ run_translation(
 
 ---
 
+## Meta-evaluation (judging the metrics)
+
+The mirror image of the translation pipeline, but for **evaluation** metrics:
+met-bouquet (`facebook/bouquet`, `met_bouquet_xstsrp`) ships human XSTS+R+P
+judgments for machine translations, so we can score automatic metrics by how
+well they track humans.
+
+- `meta-score` computes one metric over met-bouquet rows and writes **one
+  `<src>-<tgt>.<metric>.parquet` per direction** — each metric gets its own
+  files, so new metrics are added (and resumed) independently.
+- `metaevaluate` correlates each direction's metric scores with the human
+  consensus (Spearman) and writes `metaeval.csv` (one row per direction),
+  printing the overall mean and the per-resource-group means.
+- `meta-run` composes both (metaevaluation is skipped under `--shard`, like
+  `aggregate`); sharding works the same shell-loop way for GPU metrics.
+- Use a fresh `--output-dir` per configuration: `metaevaluate` reads every
+  `*.<metric>.parquet` in the directory, and resume does not distinguish files
+  scored with `--limit` or `--no-with-ref-only` from full runs.
+
+Reproduce the OMT paper Tables 8.5/8.6 for ChrF++:
+
+```bash
+bouquet-eval meta-reproduce --output-dir meta_runs/omt-paper
+```
+
+This scores all 144 reference-backed test directions and checks the numbers
+within `--tolerance` (default 0.005). met-bouquet on the Hub has no revisions
+and was partly re-annotated after the paper's freeze, so the expected numbers
+are those of the current dataset: mean 0.4165 (paper 0.414); groups
+high-high / low-high / high-low / low-low 0.418 / 0.430 / 0.424 / 0.397
+(paper low-low 0.389; the other groups match).
+
+Evaluating a **new metric** is one registry entry in
+`src/bouquet_eval/metaeval/metrics.py` (columns, scoring function, and whether
+it needs references), then:
+
+```bash
+bouquet-eval meta-run --metric mymetric --all --output-dir meta_runs/mymetric/
+```
+
+---
+
 ## Metrics
 
 - **ChrF++** (sacrebleu, `word_order=2`): per-sentence character n-gram F-score. Range `[0, 100]`.
@@ -357,7 +404,7 @@ run_translation(
 
 ```
 src/bouquet_eval/
-├── cli.py            # argparse entry point: translate / score / run
+├── cli.py            # argparse entry point: translate / score / run + meta-*
 ├── data.py           # HF dataset loader + direction enumeration
 ├── prompt.py         # zero-shot translation template + lang-name table
 ├── translate.py      # VllmChatTranslator + OpenAIChatTranslator
@@ -368,6 +415,12 @@ src/bouquet_eval/
 │   ├── chrf.py
 │   ├── metricx.py
 │   └── glotlid.py
+├── metaeval/
+│   ├── data.py            # met-bouquet loader + direction enumeration
+│   ├── metrics.py         # metric registry (one entry per metric)
+│   ├── scoring.py         # per-(direction, metric) parquet scoring
+│   ├── evaluate.py        # per-direction Spearman + resource groups
+│   └── resource_levels.py # language resource mapping (reference data)
 └── translators/
     └── hf_seq2seq.py # opt-in HF seq2seq adapters (NLLB / MADLAD / Aya)
 tests/

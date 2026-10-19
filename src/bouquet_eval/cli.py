@@ -218,6 +218,61 @@ def build_parser() -> argparse.ArgumentParser:
     _add_score_args(sp_r)
     _add_shard_arg(sp_r)
 
+    sp_ms = sub.add_parser(
+        "meta-score",
+        help="Score met-bouquet rows with one metric; writes one "
+        "<src>-<tgt>.<metric>.parquet per direction.",
+    )
+    sp_ms.add_argument("--output-dir", required=True)
+    sp_ms.add_argument(
+        "--metric", default="chrfpp", help="Metric to score (default: chrfpp)."
+    )
+    sp_ms.add_argument(
+        "--with-ref-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Skip directions without human references (the OMT paper drops them).",
+    )
+    sp_ms.add_argument(
+        "--limit", type=int, default=None, help="Max rows per direction (default: all)."
+    )
+    _add_direction_args(sp_ms)
+    _add_shard_arg(sp_ms)
+
+    sp_me = sub.add_parser(
+        "metaevaluate",
+        help="Correlate metric scores with human scores; writes metaeval.csv.",
+    )
+    sp_me.add_argument("--output-dir", required=True)
+    sp_me.add_argument(
+        "--metric", default="chrfpp", help="Which scored files to evaluate."
+    )
+
+    sp_mr = sub.add_parser(
+        "meta-run",
+        help="Meta-score, then metaevaluate (metaevaluation is skipped when "
+        "--shard is set; run it once at the end).",
+    )
+    sp_mr.add_argument("--output-dir", required=True)
+    sp_mr.add_argument("--metric", default="chrfpp")
+    sp_mr.add_argument(
+        "--with-ref-only", action=argparse.BooleanOptionalAction, default=True
+    )
+    _add_direction_args(sp_mr)
+    _add_shard_arg(sp_mr)
+
+    sp_mp = sub.add_parser(
+        "meta-reproduce",
+        help="Reproduce the OMT paper Tables 8.5/8.6 (ChrF++ on met-bouquet test).",
+    )
+    sp_mp.add_argument("--output-dir", default="meta_runs/omt-paper")
+    sp_mp.add_argument(
+        "--tolerance",
+        type=float,
+        default=0.005,
+        help="Accepted abs deviation from the expected numbers.",
+    )
+
     return p
 
 
@@ -249,6 +304,11 @@ def _resolve_directions_for_translate(args) -> list[tuple[str, str]]:
     """Translate uses the BOUQuET dataset's direction index as the source of truth."""
     from bouquet_eval.data import select_directions
 
+    return _resolve_selected_directions(args, select_directions)
+
+
+def _resolve_selected_directions(args, select_fn) -> list[tuple[str, str]]:
+    """Apply the direction CLI args to ``select_fn`` (a ``select_*directions``)."""
     if args.directions:
         explicit = []
         for tok in args.directions.split(","):
@@ -259,11 +319,15 @@ def _resolve_directions_for_translate(args) -> list[tuple[str, str]]:
                 raise SystemExit(f"Bad direction {tok!r}; expected SRC-TGT.")
             s, t = tok.split("-", 1)
             explicit.append((s, t))
-        directions = list(select_directions(explicit=explicit))
+        directions = list(select_fn(explicit=explicit))
+        found = set(directions)
+        missing = [f"{s}-{t}" for s, t in explicit if (s, t) not in found]
+        if missing:
+            logger.warning("Ignoring direction(s) not in the dataset: %s", ", ".join(missing))
     else:
         if not args.all and not args.src_lang and not args.tgt_lang:
             raise SystemExit("Specify --all, --directions, --src-lang, or --tgt-lang.")
-        directions = list(select_directions(src_filter=args.src_lang, tgt_filter=args.tgt_lang))
+        directions = list(select_fn(src_filter=args.src_lang, tgt_filter=args.tgt_lang))
     return _apply_shard(directions, getattr(args, "shard", None))
 
 
@@ -377,7 +441,8 @@ def _write_manifest(
 ) -> None:
     """Append a phase-specific manifest entry to ``output_dir/manifest.json``.
 
-    ``phase`` is one of ``"translate"`` / ``"score"``. Each call appends a new
+    ``phase`` is one of ``"translate"`` / ``"score"`` / ``"meta-score"`` /
+    ``"metaevaluate"``. Each call appends a new
     entry rather than overwriting, so a re-run / shard / resume preserves the
     full history of every translate and score invocation that produced the
     outputs in ``output_dir`` -- which is what a leaderboard reviewer needs to
@@ -388,7 +453,7 @@ def _write_manifest(
     Translate-only fields: backend/model/translator + sampling + prompt + dataset.
     Score-only fields: ``metrics`` list + metricx_{model,device,qe}.
     """
-    if phase not in ("translate", "score"):
+    if phase not in ("translate", "score", "meta-score", "metaevaluate"):
         raise ValueError(f"Unknown manifest phase {phase!r}.")
 
     from bouquet_eval import __version__
@@ -444,6 +509,18 @@ def _write_manifest(
                 },
             }
         )
+    elif phase == "meta-score":
+        from bouquet_eval.metaeval.data import DATASET_NAME, META_CONFIG
+
+        entry.update(
+            {
+                "metric": getattr(args, "metric", None),
+                "with_ref_only": bool(getattr(args, "with_ref_only", True)),
+                "dataset": {"name": DATASET_NAME, "config": META_CONFIG, "split": "test"},
+            }
+        )
+    elif phase == "metaevaluate":
+        entry.update({"metric": getattr(args, "metric", None)})
     else:  # phase == "score"
         metrics = [m.strip() for m in getattr(args, "metrics", "").split(",") if m.strip()]
         uses_metricx = "metricx" in metrics
@@ -514,41 +591,15 @@ def _scored_path(output_dir: Path, src: str, tgt: str) -> Path:
     return output_dir / f"{src}-{tgt}.scored.parquet"
 
 
-def _direction_already_scored(path: Path, required_cols: set[str]) -> bool:
-    """True if ``path`` exists, is a valid parquet, and contains every requested metric column."""
-    if not path.exists() or path.stat().st_size == 0:
-        return False
-    try:
-        import pyarrow.parquet as pq
-
-        cols = set(pq.read_schema(path).names)
-    except Exception:
-        return False
-    return required_cols.issubset(cols)
-
-
-def _atomic_write_parquet(df, path: Path) -> None:
-    import os
-    import tempfile
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-    os.close(fd)
-    try:
-        df.to_parquet(tmp, index=False)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
 def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
     import pandas as pd
 
-    from bouquet_eval.io import direction_path, read_jsonl
+    from bouquet_eval.io import (
+        atomic_write_parquet,
+        direction_path,
+        parquet_has_columns,
+        read_jsonl,
+    )
 
     output_dir = Path(args.output_dir)
     metrics = {m.strip() for m in args.metrics.split(",") if m.strip()}
@@ -571,7 +622,7 @@ def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
     # already contains every requested metric column.
     todo: list[tuple[str, str]] = []
     for s, t in directions:
-        if _direction_already_scored(_scored_path(output_dir, s, t), required_cols):
+        if parquet_has_columns(_scored_path(output_dir, s, t), required_cols):
             logger.info("[skip] %s-%s (already scored with %s)", s, t, sorted(required_cols))
         else:
             todo.append((s, t))
@@ -642,7 +693,7 @@ def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
     for direction, sub in df.groupby("__direction", sort=False):
         s, t = direction.split("-", 1)
         out_path = _scored_path(output_dir, s, t)
-        _atomic_write_parquet(sub.drop(columns="__direction"), out_path)
+        atomic_write_parquet(sub.drop(columns="__direction"), out_path)
         logger.info("[scored] %s-%s -> %s (%d rows)", s, t, out_path, len(sub))
 
     _maybe_auto_aggregate(args, output_dir)
@@ -709,6 +760,87 @@ def _do_aggregate_from_dir(output_dir: Path) -> None:
             print(f"  {k:>16}: {v:.4f}")
 
 
+def _resolve_meta_directions(args) -> list[tuple[str, str]]:
+    """Meta-score uses met-bouquet's direction index as the source of truth."""
+    from bouquet_eval.metaeval.data import select_meta_directions
+
+    return _resolve_selected_directions(args, select_meta_directions)
+
+
+def _do_meta_score(args, directions: list[tuple[str, str]] | None = None) -> None:
+    from bouquet_eval.metaeval.scoring import run_metric_scoring
+
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if directions is None:
+        directions = _resolve_meta_directions(args)
+    logger.info("Resolved %d met-bouquet direction(s).", len(directions))
+    _write_manifest(args, output_dir, directions, phase="meta-score")
+    run_metric_scoring(
+        metric=args.metric,
+        directions=directions,
+        output_dir=output_dir,
+        limit=getattr(args, "limit", None),
+        with_ref_only=bool(getattr(args, "with_ref_only", True)),
+    )
+
+
+def _do_metaevaluate(args) -> None:
+    from bouquet_eval.metaeval.evaluate import metaevaluate
+
+    output_dir = Path(args.output_dir)
+    _write_manifest(args, output_dir, [], phase="metaevaluate")
+    metaevaluate(output_dir=output_dir, metric=args.metric)
+
+
+def _do_meta_reproduce(args) -> int:
+    """Score ChrF++ on the full met-bouquet test set and check Tables 8.5/8.6."""
+    from bouquet_eval.metaeval.data import select_meta_directions
+    from bouquet_eval.metaeval.evaluate import (
+        EXPECTED_BY_GROUP,
+        EXPECTED_MEAN_SPEARMAN,
+        EXPECTED_N_DIRECTIONS,
+        metaevaluate,
+    )
+    from bouquet_eval.metaeval.scoring import run_metric_scoring
+
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    args.metric = "chrfpp"  # so the manifest records what was scored
+    directions = list(select_meta_directions())
+    logger.info("Resolved %d met-bouquet direction(s).", len(directions))
+    _write_manifest(args, output_dir, directions, phase="meta-score")
+    run_metric_scoring(
+        metric="chrfpp", directions=directions, output_dir=output_dir, with_ref_only=True
+    )
+    _write_manifest(args, output_dir, directions, phase="metaevaluate")
+    summary = metaevaluate(output_dir=output_dir, metric="chrfpp")
+
+    tol = args.tolerance
+    failures: list[str] = []
+    mean = summary["spearman"].mean()
+    print(f"\nTable 8.5 mean Spearman: {mean:.4f} (expected {EXPECTED_MEAN_SPEARMAN})")
+    if abs(mean - EXPECTED_MEAN_SPEARMAN) > tol:
+        failures.append(f"mean {mean:.4f} vs {EXPECTED_MEAN_SPEARMAN}")
+    print("Table 8.6 by group:")
+    by_group = summary.groupby("group")["spearman"].mean()
+    for group, expected in EXPECTED_BY_GROUP.items():
+        got = by_group.get(group, float("nan"))
+        flag = "" if abs(got - expected) <= tol else "  <-- OUTSIDE TOLERANCE"
+        print(f"  {group:>10}: {got:.4f} (expected {expected}){flag}")
+        if abs(got - expected) > tol:
+            failures.append(f"{group} {got:.4f} vs {expected}")
+    if len(summary) != EXPECTED_N_DIRECTIONS:
+        failures.append(f"{len(summary)} directions vs {EXPECTED_N_DIRECTIONS}")
+    if failures:
+        print("\nREPRODUCTION MISMATCH:")
+        for f in failures:
+            print(f"  - {f}")
+        return 1
+    print("\nAll expected numbers reproduced within tolerance.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(
@@ -732,6 +864,16 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "run":
         directions = _do_translate(args)
         _do_score(args, directions=directions)
+    elif args.cmd == "meta-score":
+        _do_meta_score(args)
+    elif args.cmd == "metaevaluate":
+        _do_metaevaluate(args)
+    elif args.cmd == "meta-run":
+        _do_meta_score(args)
+        if not getattr(args, "shard", None):
+            _do_metaevaluate(args)
+    elif args.cmd == "meta-reproduce":
+        return _do_meta_reproduce(args)
     else:
         raise SystemExit(f"Unknown command {args.cmd!r}")
     return 0
