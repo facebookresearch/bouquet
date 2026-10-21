@@ -66,6 +66,30 @@ def _add_direction_args(p: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_meta_score_args(p: argparse.ArgumentParser) -> None:
+    """Metric options shared by meta-score and meta-run."""
+    p.add_argument(
+        "--metric",
+        default="chrfpp",
+        help="Registered metric (default: chrfpp) or a plug-in 'package.module:factory' "
+        "returning a single-column MetricSpec.",
+    )
+    p.add_argument(
+        "--metric-kwargs",
+        default=None,
+        help="JSON object of kwargs for a plug-in metric factory.",
+    )
+    p.add_argument(
+        "--with-ref-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Skip directions without human references (the OMT paper drops them).",
+    )
+    p.add_argument(
+        "--limit", type=int, default=None, help="Max rows per direction (default: all)."
+    )
+
+
 def _add_shard_arg(p: argparse.ArgumentParser) -> None:
     """``--shard I/N`` is shared by translate, score and run.
 
@@ -224,18 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
         "<src>-<tgt>.<metric>.parquet per direction.",
     )
     sp_ms.add_argument("--output-dir", required=True)
-    sp_ms.add_argument(
-        "--metric", default="chrfpp", help="Metric to score (default: chrfpp)."
-    )
-    sp_ms.add_argument(
-        "--with-ref-only",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Skip directions without human references (the OMT paper drops them).",
-    )
-    sp_ms.add_argument(
-        "--limit", type=int, default=None, help="Max rows per direction (default: all)."
-    )
+    _add_meta_score_args(sp_ms)
     _add_direction_args(sp_ms)
     _add_shard_arg(sp_ms)
 
@@ -245,7 +258,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp_me.add_argument("--output-dir", required=True)
     sp_me.add_argument(
-        "--metric", default="chrfpp", help="Which scored files to evaluate."
+        "--metric",
+        default="chrfpp",
+        help="Which scored files to evaluate: a registered metric or a plug-in's column name.",
     )
 
     sp_mr = sub.add_parser(
@@ -254,10 +269,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--shard is set; run it once at the end).",
     )
     sp_mr.add_argument("--output-dir", required=True)
-    sp_mr.add_argument("--metric", default="chrfpp")
-    sp_mr.add_argument(
-        "--with-ref-only", action=argparse.BooleanOptionalAction, default=True
-    )
+    _add_meta_score_args(sp_mr)
     _add_direction_args(sp_mr)
     _add_shard_arg(sp_mr)
 
@@ -515,6 +527,7 @@ def _write_manifest(
         entry.update(
             {
                 "metric": getattr(args, "metric", None),
+                "metric_kwargs": _parse_kwargs_arg(getattr(args, "metric_kwargs", None), "--metric-kwargs"),
                 "with_ref_only": bool(getattr(args, "with_ref_only", True)),
                 "dataset": {"name": DATASET_NAME, "config": META_CONFIG, "split": "test"},
             }
@@ -767,9 +780,13 @@ def _resolve_meta_directions(args) -> list[tuple[str, str]]:
     return _resolve_selected_directions(args, select_meta_directions)
 
 
-def _do_meta_score(args, directions: list[tuple[str, str]] | None = None) -> None:
+def _do_meta_score(args, directions: list[tuple[str, str]] | None = None) -> str:
+    """Score ``args.metric``; returns the metric name its files are stored under."""
+    from bouquet_eval.metaeval.metrics import resolve_metric
     from bouquet_eval.metaeval.scoring import run_metric_scoring
 
+    metric_kwargs = _parse_kwargs_arg(getattr(args, "metric_kwargs", None), "--metric-kwargs")
+    name, _ = resolve_metric(args.metric, metric_kwargs)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     if directions is None:
@@ -782,15 +799,17 @@ def _do_meta_score(args, directions: list[tuple[str, str]] | None = None) -> Non
         output_dir=output_dir,
         limit=getattr(args, "limit", None),
         with_ref_only=bool(getattr(args, "with_ref_only", True)),
+        metric_kwargs=metric_kwargs,
     )
+    return name
 
 
-def _do_metaevaluate(args) -> None:
+def _do_metaevaluate(args, metric: str | None = None) -> None:
     from bouquet_eval.metaeval.evaluate import metaevaluate
 
     output_dir = Path(args.output_dir)
     _write_manifest(args, output_dir, [], phase="metaevaluate")
-    metaevaluate(output_dir=output_dir, metric=args.metric)
+    metaevaluate(output_dir=output_dir, metric=metric or args.metric)
 
 
 def _do_meta_reproduce(args) -> int:
@@ -869,9 +888,9 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "metaevaluate":
         _do_metaevaluate(args)
     elif args.cmd == "meta-run":
-        _do_meta_score(args)
+        name = _do_meta_score(args)
         if not getattr(args, "shard", None):
-            _do_metaevaluate(args)
+            _do_metaevaluate(args, metric=name)
     elif args.cmd == "meta-reproduce":
         return _do_meta_reproduce(args)
     else:

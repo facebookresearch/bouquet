@@ -81,14 +81,14 @@ def read_jsonl(path: str | os.PathLike) -> list[dict]:
     return rows
 
 
-def atomic_write_parquet(df, path: str | os.PathLike) -> None:
-    """Atomically write a dataframe to ``path`` as parquet."""
+def _atomic_write(path: str | os.PathLike, write) -> None:
+    """Call ``write(tmp_path)``, then atomically move the temp file to ``path``."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
     os.close(fd)
     try:
-        df.to_parquet(tmp, index=False)
+        write(tmp)
         os.replace(tmp, p)
     except Exception:
         try:
@@ -96,6 +96,16 @@ def atomic_write_parquet(df, path: str | os.PathLike) -> None:
         except OSError:
             pass
         raise
+
+
+def atomic_write_parquet(df, path: str | os.PathLike) -> None:
+    """Atomically write a dataframe to ``path`` as parquet."""
+    _atomic_write(path, lambda tmp: df.to_parquet(tmp, index=False))
+
+
+def atomic_write_text(text: str, path: str | os.PathLike) -> None:
+    """Atomically write ``text`` to ``path``."""
+    _atomic_write(path, lambda tmp: Path(tmp).write_text(text))
 
 
 def parquet_has_columns(path: str | os.PathLike, required_cols: set[str]) -> bool:

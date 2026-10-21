@@ -381,12 +381,37 @@ are those of the current dataset: mean 0.4165 (paper 0.414); groups
 high-high / low-high / high-low / low-low 0.418 / 0.430 / 0.424 / 0.397
 (paper low-low 0.389; the other groups match).
 
+Available metrics: `chrfpp`, and MetricX-24
+(`google/metricx-24-hybrid-xl-v2p6-bfloat16`, needs a GPU) in three input
+configurations, as in the OMT technical report:
+`metricx_src` (source only, QE), `metricx_ref` (reference only) and
+`metricx_both` (source + reference). MetricX is lower-is-better, so
+`metaevaluate` negates it before correlating; higher is better for every
+reported Spearman.
+
 Evaluating a **new metric** is one registry entry in
 `src/bouquet_eval/metaeval/metrics.py` (columns, scoring function, and whether
 it needs references), then:
 
 ```bash
 bouquet-eval meta-run --metric mymetric --all --output-dir meta_runs/mymetric/
+```
+
+Or plug it in **without touching the codebase**, like `--translator` for MT:
+pass `--metric package.module:factory` (plus optional `--metric-kwargs` JSON),
+where `factory(**kwargs)` returns a single-column `MetricSpec`. The files are
+named after that column, and a `<column>.metric.json` card records the plug-in
+and its kwargs, so `metaevaluate --metric <column>` works without importing it.
+Keep factories cheap and load models lazily.
+
+`bouquet_eval.metaeval.plugins.xcomet` is such a plug-in, set up like the OMT
+report (`Unbabel/XCOMET-XL`, fp16, batch size 64), with `mode` `src`, `ref` or
+`both`. `unbabel-comet` conflicts with the `vllm` extra, so give it its own env:
+
+```bash
+UV_PROJECT_ENVIRONMENT=.venv-xcomet uv sync --extra xcomet
+.venv-xcomet/bin/bouquet-eval meta-run --all --output-dir meta_runs/xcomet_both/ \
+    --metric bouquet_eval.metaeval.plugins.xcomet:make_xcomet --metric-kwargs '{"mode": "both"}'
 ```
 
 ---
@@ -397,6 +422,15 @@ bouquet-eval meta-run --metric mymetric --all --output-dir meta_runs/mymetric/
 - **MetricX-24-hybrid-xl** (default `google/metricx-24-hybrid-xl-v2p6`): a learned regression metric. Lower is better; range `[0, 25]`. By default uses both source and reference; pass `--metricx-qe` for reference-free.
 - **GlotLID** (`cis-lmu/glotlid`): probability that the FastText LID model assigns the *expected* target language to the hypothesis. A small remap table aligns BOUQuET codes (e.g. `cmn_Hans`) to GlotLID's label space (e.g. `cmn_Hani`).
 - **GlotLID × MetricX** (`glotlid_x_metricx`): a composite that `aggregate` computes from the two metrics as `glotlid_score * (1 - sqrt(metricx / 25))`. The rescaling maps a perfect MetricX of 0 to 1 and the worst of 25 to 0 (while compressing the high-error tail), so the product lives in `[0, 1]` and rewards both correct target-language ID and high translation quality. Only emitted when both `glotlid_score` and `metricx` are present.
+
+If MetricX or XCOMET fails with `CUDNN_STATUS_SUBLIBRARY_VERSION_MISMATCH`, the pip-installed
+cuDNN is loading a sub-library from a different system-wide cuDNN. Setting
+PyTorch's `TORCH_CUDNN_SDPA_DEPRIORITIZED=1` makes attention prefer its non-cuDNN
+kernels and avoids the mismatch:
+
+```bash
+TORCH_CUDNN_SDPA_DEPRIORITIZED=1 bouquet-eval meta-run --metric metricx_both --all --output-dir meta_runs/metricx_both/
+```
 
 ---
 
@@ -420,7 +454,9 @@ src/bouquet_eval/
 │   ├── metrics.py         # metric registry (one entry per metric)
 │   ├── scoring.py         # per-(direction, metric) parquet scoring
 │   ├── evaluate.py        # per-direction Spearman + resource groups
-│   └── resource_levels.py # language resource mapping (reference data)
+│   ├── resource_levels.py # language resource mapping (reference data)
+│   └── plugins/
+│       └── xcomet.py      # opt-in XCOMET plug-in (example of --metric pkg:factory)
 └── translators/
     └── hf_seq2seq.py # opt-in HF seq2seq adapters (NLLB / MADLAD / Aya)
 tests/

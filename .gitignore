@@ -21,7 +21,7 @@ meta_runs/
 *.tmp
 
 # env
-.venv/
+.venv*/
 
 # ignoring uv.lock
 uv.lock

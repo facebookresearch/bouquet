@@ -59,10 +59,10 @@ def test_resource_group():
 
 
 def test_unknown_metric_rejected():
-    from bouquet_eval.metaeval.metrics import score_metric_rows
+    from bouquet_eval.metaeval.metrics import resolve_metric
 
     with pytest.raises(SystemExit):
-        score_metric_rows("nope", [], [])
+        resolve_metric("nope")
 
 
 def _fake_rows(n: int = 5, has_ref: bool = True) -> list:
@@ -119,7 +119,9 @@ def test_score_then_metaevaluate_synthetic(tmp_path, monkeypatch):
     def fail(*a, **k):
         raise AssertionError("rescored an already-scored direction")
 
-    monkeypatch.setattr(meta_metrics, "score_metric_rows", fail)
+    monkeypatch.setitem(
+        meta_metrics.METRICS, "chrfpp", meta_metrics.METRICS["chrfpp"]._replace(score_fn=fail)
+    )
     assert main(["meta-score", "--metric", "chrfpp", "--all", "--output-dir", str(out)]) == 0
 
     assert main(["metaevaluate", "--output-dir", str(out), "--metric", "chrfpp"]) == 0
@@ -184,6 +186,158 @@ def test_unknown_explicit_direction_warns(tmp_path, monkeypatch, caplog):
         )
     assert "eng_Latn-xxx_Latn" in caplog.text
     assert "eng_Latn-deu_Latn" not in caplog.text
+
+
+def test_metricx_prompt_modes():
+    from bouquet_eval.metrics.metricx import _build_prompts
+
+    both = _build_prompts(["c"], ["s"], ["r"], qe=None, style23=False)
+    assert both == ["source: s candidate: c reference: r"]
+    src_only = _build_prompts(["c"], ["s"], None, qe=None, style23=False)
+    assert src_only == ["source: s candidate: c"]
+    ref_only = _build_prompts(["c"], None, ["r"], qe=None, style23=False)
+    assert ref_only == ["source:  candidate: c reference: r"]
+    with pytest.raises(ValueError):
+        _build_prompts(["c"], None, ["r"], qe=True, style23=False)
+    with pytest.raises(ValueError):
+        _build_prompts(["c"], ["s"], None, qe=False, style23=False)
+
+
+class _FakeMetricX:
+    def __init__(self):
+        self.calls = []
+
+    def score(self, translations, sources=None, references=None, progress_bar=False):
+        self.calls.append((sources is not None, references is not None))
+        # Lower is better, like MetricX: invert the synthetic human score.
+        return [-float(t.split()[-1]) for t in translations]
+
+
+@pytest.mark.parametrize(
+    "metric,expected_inputs",
+    [
+        ("metricx_src", (True, False)),
+        ("metricx_ref", (False, True)),
+        ("metricx_both", (True, True)),
+    ],
+)
+def test_metricx_configs(tmp_path, monkeypatch, metric, expected_inputs):
+    import pandas as pd
+
+    import bouquet_eval.metaeval.metrics as meta_metrics
+    from bouquet_eval.metaeval.evaluate import metaevaluate
+    from bouquet_eval.metaeval.scoring import run_metric_scoring
+
+    _patch_meta_data(monkeypatch, _fake_rows())
+    fake = _FakeMetricX()
+    monkeypatch.setattr(meta_metrics, "_metricx_scorer", lambda: fake)
+
+    run_metric_scoring(
+        metric=metric, directions=[("eng_Latn", "deu_Latn")], output_dir=tmp_path, progress=False
+    )
+    assert fake.calls == [expected_inputs]
+    df = pd.read_parquet(tmp_path / f"eng_Latn-deu_Latn.{metric}.parquet")
+    assert metric in df.columns
+    # Lower-is-better scores are negated, so a perfect inverse tracks humans at +1.
+    summary = metaevaluate(output_dir=tmp_path, metric=metric)
+    assert summary["spearman"].iloc[0] == pytest.approx(1.0)
+
+
+def _install_fake_plugin(monkeypatch) -> None:
+    import sys
+    import types
+
+    from bouquet_eval.metaeval.metrics import MetricSpec
+
+    def make(scale=1.0):
+        def score(sources, translations, references):
+            # Lower is better: an inverted, scaled copy of the synthetic human score.
+            return {"myerr": [-scale * float(t.split()[-1]) for t in translations]}
+
+        return MetricSpec(columns=("myerr",), score_fn=score, needs_ref=False, higher_is_better=False)
+
+    monkeypatch.setitem(sys.modules, "fake_plugin", types.SimpleNamespace(make=make))
+
+
+def test_plugin_metric_via_cli(tmp_path, monkeypatch):
+    import json
+
+    from bouquet_eval.cli import main
+
+    _patch_meta_data(monkeypatch, _fake_rows())
+    _install_fake_plugin(monkeypatch)
+    out = tmp_path / "meta"
+    argv = ["--metric", "fake_plugin:make", "--metric-kwargs", '{"scale": 2}']
+    assert main(["meta-run", *argv, "--all", "--output-dir", str(out)]) == 0
+    assert (out / "eng_Latn-deu_Latn.myerr.parquet").exists()
+    card = json.loads((out / "myerr.metric.json").read_text())
+    assert card["metric"] == "fake_plugin:make" and card["kwargs"] == {"scale": 2}
+
+    # metaevaluate works by name from the card alone, and honours higher_is_better=False.
+    monkeypatch.delitem(__import__("sys").modules, "fake_plugin")
+    assert main(["metaevaluate", "--metric", "myerr", "--output-dir", str(out)]) == 0
+    import pandas as pd
+
+    assert pd.read_csv(out / "metaeval.csv")["spearman"].iloc[0] == pytest.approx(1.0)
+
+
+def test_plugin_card_mismatch_rejected(tmp_path, monkeypatch):
+    from bouquet_eval.cli import main
+
+    _patch_meta_data(monkeypatch, _fake_rows())
+    _install_fake_plugin(monkeypatch)
+    base = ["meta-score", "--metric", "fake_plugin:make", "--all", "--output-dir", str(tmp_path)]
+    assert main(base) == 0
+    with pytest.raises(SystemExit):
+        main([*base, "--metric-kwargs", '{"scale": 3}'])
+
+
+def test_metric_kwargs_rejected_for_registered_metric():
+    from bouquet_eval.metaeval.metrics import resolve_metric
+
+    with pytest.raises(SystemExit):
+        resolve_metric("chrfpp", {"x": 1})
+
+
+@pytest.mark.parametrize(
+    "mode,keys", [("src", {"mt", "src"}), ("ref", {"mt", "ref"}), ("both", {"mt", "src", "ref"})]
+)
+def test_xcomet_plugin_modes(tmp_path, monkeypatch, mode, keys):
+    import sys
+    import types
+
+    from bouquet_eval.metaeval.plugins import xcomet
+    from bouquet_eval.metaeval.scoring import run_metric_scoring
+
+    seen = {}
+
+    class FakeModel:
+        def half(self):
+            seen["half"] = True
+            return self
+
+        def predict(self, data, batch_size, gpus, progress_bar):
+            seen["keys"], seen["batch_size"], seen["gpus"] = set(data[0]), batch_size, gpus
+            return types.SimpleNamespace(scores=[float(d["mt"].split()[-1]) for d in data])
+
+    fake_comet = types.SimpleNamespace(
+        download_model=lambda name: f"/ckpt/{name}", load_from_checkpoint=lambda path: FakeModel()
+    )
+    monkeypatch.setitem(sys.modules, "comet", fake_comet)
+    xcomet._load_model.cache_clear()
+    _patch_meta_data(monkeypatch, _fake_rows())
+
+    run_metric_scoring(
+        metric="bouquet_eval.metaeval.plugins.xcomet:make_xcomet",
+        metric_kwargs={"mode": mode},
+        directions=[("eng_Latn", "deu_Latn")],
+        output_dir=tmp_path,
+        progress=False,
+    )
+    xcomet._load_model.cache_clear()
+    assert seen == {"half": True, "keys": keys, "batch_size": 64, "gpus": 1}
+    assert (tmp_path / f"eng_Latn-deu_Latn.xcomet_{mode}.parquet").exists()
+    assert (tmp_path / f"xcomet_{mode}.metric.json").exists()
 
 
 @pytest.mark.slow

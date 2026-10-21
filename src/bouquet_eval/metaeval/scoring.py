@@ -34,6 +34,7 @@ def run_metric_scoring(
     limit: int | None = None,
     progress: bool = True,
     with_ref_only: bool = True,
+    metric_kwargs: dict | None = None,
 ) -> list[tuple[str, str]]:
     """Score ``metric`` on met-bouquet directions; write per-direction files.
 
@@ -42,16 +43,23 @@ def run_metric_scoring(
     lacking human references — the OMT paper drops them so reference-based
     and reference-free metrics stay comparable. Reference-based metrics always
     skip such directions. Returns the directions actually scored in this call.
+
+    ``metric`` is a registered name or a ``pkg.module:factory`` plug-in (called
+    with ``metric_kwargs``); a plug-in's files are named after its column, and
+    a ``<name>.metric.json`` card is written for :func:`metaevaluate`.
     """
     from tqdm.auto import tqdm
 
     from bouquet_eval.io import atomic_write_parquet, parquet_has_columns
     from bouquet_eval.metaeval import data as meta_data
-    from bouquet_eval.metaeval.metrics import get_metric, score_metric_rows
+    from bouquet_eval.metaeval.metrics import resolve_metric, write_card
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    spec = get_metric(metric)
+    name, spec = resolve_metric(metric, metric_kwargs)
+    if name != metric:
+        write_card(out, name, metric, metric_kwargs, spec)
+    metric = name
     required = set(spec.columns)
     require_ref = with_ref_only or spec.needs_ref
 
@@ -79,8 +87,10 @@ def run_metric_scoring(
             continue
         df = pd.DataFrame([r.__dict__ for r in rows])
         df["direction"] = f"{src}-{tgt}"
-        scores = score_metric_rows(
-            metric, df["mt_text"].tolist(), df["ref_text"].tolist()
+        scores = spec.score_fn(
+            df["src_text"].tolist(),
+            df["mt_text"].tolist(),
+            df["ref_text"].tolist(),
         )
         for col, vals in scores.items():
             df[col] = vals

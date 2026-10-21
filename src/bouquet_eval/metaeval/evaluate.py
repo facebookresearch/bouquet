@@ -71,14 +71,16 @@ def metaevaluate(output_dir: str | Path, metric: str):
     import pandas as pd
 
     from bouquet_eval.metaeval.data import HUMAN_SCORE_COL
-    from bouquet_eval.metaeval.metrics import metric_columns
+    from bouquet_eval.metaeval.metrics import eval_info
 
     out = Path(output_dir)
-    (metric_col,) = metric_columns(metric)
+    metric_col, higher_is_better = eval_info(metric, out)
     files = sorted(out.glob(f"*-*.{metric}.parquet"))
     if not files:
         raise SystemExit(f"No .{metric}.parquet files found in {out}.")
     df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+    if not higher_is_better:
+        df[metric_col] = -df[metric_col]
     per_dir = per_direction_spearman(
         df, metric_col=metric_col, target_col=HUMAN_SCORE_COL
     )
