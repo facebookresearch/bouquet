@@ -330,6 +330,7 @@ class OpenAIChatTranslator:
         concurrency: int = 16,
         max_retries: int = 5,
         timeout: float = 120.0,
+        extra_body: dict | None = None,
     ) -> None:
         from openai import OpenAI  # lazy import
 
@@ -345,6 +346,7 @@ class OpenAIChatTranslator:
         self.seed = seed
         self.system_prompt = system_prompt
         self.concurrency = concurrency
+        self.extra_body = extra_body
 
     def _one(self, prompt: str) -> str:
         msgs: list[dict] = []
@@ -358,6 +360,7 @@ class OpenAIChatTranslator:
             temperature=self.temperature,
             top_p=self.top_p,
             seed=self.seed,
+            extra_body=self.extra_body,
         )
         return (resp.choices[0].message.content or "").strip()
 
