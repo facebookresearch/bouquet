@@ -4,9 +4,9 @@
 # LICENSE file in the root directory of this source tree.
 """Loading the BOUQuET benchmark from the HuggingFace Hub.
 
-The dataset (`facebook/bouquet`, config `benchmark_sentence_level`) provides
-854 parallel sentences for each of ~1062 language directions. Each row carries
-the source/target text plus `src_lang` / `tgt_lang` codes (e.g. ``eng_Latn``).
+The dataset (`facebook/bouquet`) provides sentence- and paragraph-level
+benchmarks. Each row carries source/target text, `src_lang` / `tgt_lang` codes
+(e.g. ``eng_Latn``), and an optional `uniq_id`.
 """
 
 from __future__ import annotations
@@ -20,10 +20,20 @@ DEFAULT_CONFIG = "benchmark_sentence_level"
 DEFAULT_SPLIT = "test"
 
 
+def config_for_level(level: str = "sentence") -> str:
+    """Return the BOUQuET benchmark config for a translation level."""
+    if level == "sentence":
+        return DEFAULT_CONFIG
+    if level == "paragraph":
+        return "benchmark_paragraph_level"
+    raise ValueError(f"Unknown translation level {level!r}; expected 'sentence' or 'paragraph'.")
+
+
 @dataclass(frozen=True)
 class Pair:
     src_text: str
     tgt_text: str
+    uniq_id: str | None = None
 
 
 @lru_cache(maxsize=2)
@@ -69,7 +79,7 @@ def load_direction(
     config: str = DEFAULT_CONFIG,
     split: str = DEFAULT_SPLIT,
 ) -> list[Pair]:
-    """Return the parallel sentences for a single direction.
+    """Return parallel translation units for a single direction.
 
     Uses the precomputed direction index (built once on first use) and
     ``ds.select(indices)`` to avoid rescanning the full dataset per call.
@@ -83,8 +93,10 @@ def load_direction(
     if not indices:
         return []
     sub = ds.select(indices)
+    ids = sub["uniq_id"] if "uniq_id" in sub.column_names else [None] * len(sub)
     return [
-        Pair(src_text=s, tgt_text=t) for s, t in zip(sub["src_text"], sub["tgt_text"], strict=True)
+        Pair(src_text=s, tgt_text=t, uniq_id=uid)
+        for s, t, uid in zip(sub["src_text"], sub["tgt_text"], ids, strict=True)
     ]
 
 

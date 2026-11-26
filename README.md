@@ -4,7 +4,7 @@ A small pipeline for reproducing **[BOUQuET](https://huggingface.co/datasets/fac
 
 It is intentionally minimal:
 
-- One dataset (`facebook/bouquet`, `benchmark_sentence_level`).
+- One dataset (`facebook/bouquet`), with sentence-level translation by default and optional paragraph-level translation.
 - One inference path (single-turn chat) with two backends: **vLLM** (offline, in-process) or any **OpenAI-compatible HTTP** endpoint.
 - Three metrics: **ChrF++**, **MetricX-24**, **GlotLID**.
 - No orchestration: the CLI never spawns processes itself. Multi-GPU / multi-node parallelism is user-driven via `--shard I/N` plus a shell loop (or Slurm `srun`, k8s indexed jobs, etc.) — see *Run all directions on an 8-GPU node* below.
@@ -73,13 +73,34 @@ bouquet-eval translate \
 
 `--base-url` lets you point at any compatible server (a local `vllm serve`, OpenRouter, Together, etc.).
 
+### Translate whole paragraphs
+
+Add `--level=paragraph` to `translate` or `run` to use the
+`benchmark_paragraph_level` config. The default is `--level=sentence`
+(`benchmark_sentence_level`). Each paragraph is translated and scored as one
+unit, with its original line breaks preserved in the source and reference.
+`--limit N` selects N units at the chosen level.
+
+```bash
+bouquet-eval run \
+    --backend openai --model gpt-4o-mini \
+    --src-lang eng_Latn --tgt-lang fra_Latn \
+    --level=paragraph \
+    --output-dir /tmp/bouquet-gpt-4o-mini-paragraph/
+```
+
+Use a **separate output directory for each level**: resume checks direction
+files, not the dataset configuration, and would reuse existing sentence outputs.
+Paragraphs may need larger `--max-tokens` and, for vLLM, `--max-model-len` values.
+Scoring reads the saved texts, so `score` and `aggregate` need no level flag.
+
 ### Score the translations
 
 ```bash
 bouquet-eval score --output-dir runs/llama-3.1-8b/
 ```
 
-This writes `runs/llama-3.1-8b/scores.csv` (one row per direction) and `runs/llama-3.1-8b/scored_rows.parquet` (per-sentence detail).
+This writes per-direction mean scores and full per-unit scored rows in your output directory.
 
 ### Run translate + score in one go
 
@@ -129,7 +150,7 @@ Translation, scoring, and aggregate are all independently resumable at the direc
 bouquet-eval translate --output-dir DIR
                        [--all | --src-lang ... | --tgt-lang ... | --directions ...] [--shard I/N]
                        --backend {vllm,openai} --model NAME [--system-prompt ...] [--limit N]
-                       [--tensor-parallel-size N] ...
+                       [--level {sentence,paragraph}] [--tensor-parallel-size N] ...
 bouquet-eval score     --output-dir DIR [--shard I/N]
                        [--all | --src-lang ... | --tgt-lang ... | --directions ...]
                        [--metrics chrf,metricx,glotlid] [--metricx-model ...]
@@ -150,7 +171,8 @@ Direction selection (any combination):
 
 Useful flags:
 
-- `--limit N`: take only the first N sentences per direction (handy for smoke tests).
+- `--level {sentence,paragraph}`: choose the translation unit on `translate` or `run` (default: sentence).
+- `--limit N`: take only the first N translation units per direction (handy for smoke tests).
 - `--system-prompt "..."`: prepend a system message; default is empty.
 - `--temperature 0 --seed 0`: greedy by default, for reproducibility.
 - Sharding: `--shard I/N` makes a single process handle only directions `[I::N]`. Multi-GPU / multi-node parallelism is done by spawning N shard processes from the shell (see *Run all directions on an 8-GPU node* above) and calling `bouquet-eval aggregate` once they all finish.
@@ -173,7 +195,9 @@ runs/<your-model>/
 └── scored_rows.parquet                     # produced by `aggregate`: concatenated per-row
 ```
 
-Each translation JSONL row contains: `src_lang`, `tgt_lang`, `src_text`, `ref_text`, `mt_text`. Each `<src>-<tgt>.scored.parquet` produced by `score` carries those columns plus whichever of `chrfpp`, `metricx`, `glotlid_score`, `glotlid_pred` were requested. `aggregate` concatenates them into `scored_rows.parquet` and emits per-direction means as `scores.csv`. The `score` command auto-runs `aggregate` for you when `--shard` is absent.
+Each translation JSONL row contains: `src_lang`, `tgt_lang`, `src_text`, `ref_text`, `mt_text`, plus `uniq_id` when the dataset provides a non-null ID. IDs are preserved in per-direction and aggregated scored outputs. Older translations without `uniq_id` remain valid for scoring, aggregation, and resume.
+
+Each per-direction scored Parquet produced by `score` carries those columns plus whichever of `chrfpp`, `metricx`, `glotlid_score`, `glotlid_pred` were requested. `aggregate` concatenates all scored rows and emits per-direction means. The `score` command auto-runs `aggregate` for you when `--shard` is absent.
 
 ---
 

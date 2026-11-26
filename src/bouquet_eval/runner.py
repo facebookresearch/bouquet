@@ -32,6 +32,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from bouquet_eval.data import DEFAULT_CONFIG
+
 if TYPE_CHECKING:
     from bouquet_eval.prompt import PromptFn
     from bouquet_eval.translate import Translator
@@ -46,8 +48,13 @@ def run_translation(
     limit: int | None = None,
     progress: bool = True,
     prompt_fn: PromptFn | None = None,
+    config: str = DEFAULT_CONFIG,
 ) -> list[tuple[str, str]]:
     """Translate the given directions and write per-direction JSONL files.
+
+    ``config`` selects the sentence-level (default) or paragraph-level dataset.
+    Each source text is translated intact. Use separate output directories for
+    different configs; resume identifies existing output by direction only.
 
     Resumable: directions whose output file already passes :func:`is_complete`
     are skipped without ever calling the translator. Returns the list of
@@ -83,7 +90,7 @@ def run_translation(
     iterator = tqdm(todo, desc="directions") if progress else todo
     translated: list[tuple[str, str]] = []
     for src, tgt in iterator:
-        pairs = load_direction(src, tgt, limit=limit)
+        pairs = load_direction(src, tgt, limit=limit, config=config)
         if not pairs:
             logger.warning("[empty] %s-%s -- no rows in dataset", src, tgt)
             continue
@@ -109,6 +116,8 @@ def run_translation(
                 "ref_text": pair.tgt_text,
                 "mt_text": result.text,
             }
+            if pair.uniq_id is not None:
+                row["uniq_id"] = pair.uniq_id
             # Skip the column entirely when empty: an empty dict serializes as
             # an empty struct, which pyarrow refuses to write to parquet during
             # aggregation.

@@ -38,6 +38,7 @@ import argparse
 import json
 import logging
 import sys
+from functools import partial
 from pathlib import Path
 
 logger = logging.getLogger("bouquet_eval")
@@ -108,6 +109,12 @@ def _add_shard_arg(p: argparse.ArgumentParser) -> None:
 
 def _add_translate_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
+        "--level",
+        choices=["sentence", "paragraph"],
+        default="sentence",
+        help="Translation unit (default: sentence). Use a separate output directory for each level.",
+    )
+    p.add_argument(
         "--backend",
         choices=["vllm", "openai"],
         default=None,
@@ -146,7 +153,10 @@ def _add_translate_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--top-p", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument(
-        "--limit", type=int, default=None, help="Max sentences per direction (default: all 854)."
+        "--limit",
+        type=int,
+        default=None,
+        help="Max translation units per direction (default: all).",
     )
     # vllm-specific
     p.add_argument(
@@ -314,9 +324,10 @@ def _apply_shard(items: list, shard: str | None) -> list:
 
 def _resolve_directions_for_translate(args) -> list[tuple[str, str]]:
     """Translate uses the BOUQuET dataset's direction index as the source of truth."""
-    from bouquet_eval.data import select_directions
+    from bouquet_eval.data import config_for_level, select_directions
 
-    return _resolve_selected_directions(args, select_directions)
+    config = config_for_level(getattr(args, "level", "sentence"))
+    return _resolve_selected_directions(args, partial(select_directions, config=config))
 
 
 def _resolve_selected_directions(args, select_fn) -> list[tuple[str, str]]:
@@ -479,7 +490,7 @@ def _write_manifest(
     }
 
     if phase == "translate":
-        from bouquet_eval.data import DATASET_NAME, DEFAULT_CONFIG, DEFAULT_SPLIT
+        from bouquet_eval.data import DATASET_NAME, DEFAULT_SPLIT, config_for_level
         from bouquet_eval.prompt import USER_TEMPLATE
 
         parsed_translator_kwargs = None
@@ -515,7 +526,8 @@ def _write_manifest(
                 "prompt_template": None if getattr(args, "prompt_fn", None) else USER_TEMPLATE,
                 "dataset": {
                     "name": DATASET_NAME,
-                    "config": DEFAULT_CONFIG,
+                    "config": config_for_level(getattr(args, "level", "sentence")),
+                    "level": getattr(args, "level", "sentence"),
                     "split": DEFAULT_SPLIT,
                     "limit": getattr(args, "limit", None),
                 },
@@ -566,6 +578,7 @@ def _write_manifest(
 
 
 def _do_translate(args) -> list[tuple[str, str]]:
+    from bouquet_eval.data import config_for_level
     from bouquet_eval.io import direction_path, is_complete
     from bouquet_eval.runner import run_translation
 
@@ -588,6 +601,7 @@ def _do_translate(args) -> list[tuple[str, str]]:
         output_dir=output_dir,
         limit=args.limit,
         prompt_fn=prompt_fn,
+        config=config_for_level(getattr(args, "level", "sentence")),
     )
     return directions
 
