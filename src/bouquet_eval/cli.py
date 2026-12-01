@@ -86,9 +86,7 @@ def _add_meta_score_args(p: argparse.ArgumentParser) -> None:
         default=True,
         help="Skip directions without human references (the OMT paper drops them).",
     )
-    p.add_argument(
-        "--limit", type=int, default=None, help="Max rows per direction (default: all)."
-    )
+    p.add_argument("--limit", type=int, default=None, help="Max rows per direction (default: all).")
 
 
 def _add_shard_arg(p: argparse.ArgumentParser) -> None:
@@ -108,6 +106,14 @@ def _add_shard_arg(p: argparse.ArgumentParser) -> None:
 
 
 def _add_translate_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--dataset", choices=["bouquet", "parquet"], default="bouquet")
+    p.add_argument("--dataset-path", help="Local Parquet file or dataset directory.")
+    p.add_argument("--dataset-split", help="Explicit split (required for local Parquet).")
+    p.add_argument("--dataset-name", help="Versioned dataset name recorded in outputs.")
+    p.add_argument(
+        "--bidirectional", action="store_true", help="Also translate reversed local pairs."
+    )
+    p.add_argument("--languages-file", help="UTF-8 allow-list: one exact language code per line.")
     p.add_argument(
         "--level",
         choices=["sentence", "paragraph"],
@@ -322,10 +328,56 @@ def _apply_shard(items: list, shard: str | None) -> list:
     return sliced
 
 
-def _resolve_directions_for_translate(args) -> list[tuple[str, str]]:
-    """Translate uses the BOUQuET dataset's direction index as the source of truth."""
-    from bouquet_eval.data import config_for_level, select_directions
+def _build_dataset(args):
+    """Resolve the dataset once; keep the legacy default loader path unchanged."""
+    if hasattr(args, "_dataset_adapter"):
+        return args._dataset_adapter
+    from bouquet_eval.data import config_for_level
+    from bouquet_eval.datasets import BouquetDataset, ParquetDataset
 
+    kind = getattr(args, "dataset", "bouquet")
+    if kind == "bouquet":
+        if any(getattr(args, k, None) for k in ("dataset_path", "bidirectional", "languages_file")):
+            raise SystemExit(
+                "--dataset-path/--bidirectional/--languages-file require --dataset parquet."
+            )
+        split = getattr(args, "dataset_split", None)
+        adapter = (
+            BouquetDataset(config_for_level(getattr(args, "level", "sentence")), split)
+            if split
+            else None
+        )
+    else:
+        if getattr(args, "level", "sentence") != "sentence":
+            raise SystemExit("The local Parquet adapter supports sentence-level data only.")
+        if not getattr(args, "dataset_path", None) or not getattr(args, "dataset_split", None):
+            raise SystemExit("--dataset parquet requires --dataset-path and --dataset-split.")
+        languages = None
+        if getattr(args, "languages_file", None):
+            languages = [
+                line.split("#", 1)[0].strip()
+                for line in Path(args.languages_file).read_text().splitlines()
+            ]
+            languages = [line for line in languages if line]
+        adapter = ParquetDataset(
+            args.dataset_path,
+            split=args.dataset_split,
+            bidirectional=args.bidirectional,
+            languages=languages,
+            name=getattr(args, "dataset_name", None),
+        )
+    args._dataset_adapter = adapter
+    return adapter
+
+
+def _resolve_directions_for_translate(args) -> list[tuple[str, str]]:
+    """Translate uses the selected dataset's direction index."""
+    from bouquet_eval.data import config_for_level, select_directions
+    from bouquet_eval.datasets import select_adapter_directions
+
+    adapter = _build_dataset(args)
+    if adapter is not None:
+        return _resolve_selected_directions(args, partial(select_adapter_directions, adapter))
     config = config_for_level(getattr(args, "level", "sentence"))
     return _resolve_selected_directions(args, partial(select_directions, config=config))
 
@@ -539,7 +591,9 @@ def _write_manifest(
         entry.update(
             {
                 "metric": getattr(args, "metric", None),
-                "metric_kwargs": _parse_kwargs_arg(getattr(args, "metric_kwargs", None), "--metric-kwargs"),
+                "metric_kwargs": _parse_kwargs_arg(
+                    getattr(args, "metric_kwargs", None), "--metric-kwargs"
+                ),
                 "with_ref_only": bool(getattr(args, "with_ref_only", True)),
                 "dataset": {"name": DATASET_NAME, "config": META_CONFIG, "split": "test"},
             }
@@ -558,20 +612,14 @@ def _write_manifest(
             }
         )
 
-    path = output_dir / "manifest.json"
-    history: list[dict] = []
-    if path.exists():
-        try:
-            history = json.loads(path.read_text())
-            if not isinstance(history, list):
-                history = [history]
-        except (OSError, json.JSONDecodeError):
-            history = []
-    history.append(entry)
-    try:
-        path.write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n")
-    except OSError as e:
-        logger.warning("Could not write manifest: %s", e)
+    if phase == "translate" and getattr(args, "_dataset_adapter", None) is not None:
+        entry["dataset"] = args._dataset_adapter.metadata() | {
+            "level": getattr(args, "level", "sentence"),
+            "limit": getattr(args, "limit", None),
+        }
+    from bouquet_eval.io import append_json_history
+
+    append_json_history(output_dir / "manifest.json", entry)
 
 
 # ---------------------------- subcommands --------------------------------- #
@@ -587,7 +635,23 @@ def _do_translate(args) -> list[tuple[str, str]]:
     directions = _resolve_directions_for_translate(args)
     logger.info("Resolved %d direction(s).", len(directions))
 
-    todo = [(s, t) for s, t in directions if not is_complete(direction_path(output_dir, s, t))]
+    adapter = _build_dataset(args)
+    if adapter is None:
+        todo = [(s, t) for s, t in directions if not is_complete(direction_path(output_dir, s, t))]
+    else:
+        from bouquet_eval.runner import adapter_translation_complete
+
+        todo = [
+            (s, t)
+            for s, t in directions
+            if not adapter_translation_complete(
+                direction_path(output_dir, s, t),
+                adapter.load_direction(s, t, limit=args.limit),
+                s,
+                t,
+                adapter,
+            )
+        ]
     if not todo:
         logger.info("All directions already complete.")
         return directions
@@ -602,6 +666,7 @@ def _do_translate(args) -> list[tuple[str, str]]:
         limit=args.limit,
         prompt_fn=prompt_fn,
         config=config_for_level(getattr(args, "level", "sentence")),
+        dataset=adapter,
     )
     return directions
 

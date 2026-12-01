@@ -35,10 +35,42 @@ from typing import TYPE_CHECKING
 from bouquet_eval.data import DEFAULT_CONFIG
 
 if TYPE_CHECKING:
+    from bouquet_eval.datasets import DatasetAdapter
     from bouquet_eval.prompt import PromptFn
     from bouquet_eval.translate import Translator
 
 logger = logging.getLogger(__name__)
+
+
+def adapter_translation_complete(path, pairs, src, tgt, dataset: DatasetAdapter) -> bool:
+    """Strict resume validation for external data; adding new directions is safe."""
+    from bouquet_eval.io import is_complete, read_jsonl
+
+    if not is_complete(path):
+        return False
+    rows = read_jsonl(path)
+    identity = dataset.metadata()
+    valid = len(rows) == len(pairs)
+    if valid:
+        for row, pair in zip(rows, pairs, strict=True):
+            expected = {
+                "src_lang": src,
+                "tgt_lang": tgt,
+                "src_text": pair.src_text,
+                "ref_text": pair.tgt_text,
+                "uniq_id": pair.uniq_id,
+                "dataset_id": identity["name"],
+                "dataset_split": identity["split"],
+            }
+            if any(row.get(k) != v for k, v in expected.items()):
+                valid = False
+                break
+    if not valid:
+        raise ValueError(
+            f"Existing translations at {path} do not match the dataset/split/limit. "
+            "Use a separate output directory; outputs were not overwritten."
+        )
+    return True
 
 
 def run_translation(
@@ -49,6 +81,7 @@ def run_translation(
     progress: bool = True,
     prompt_fn: PromptFn | None = None,
     config: str = DEFAULT_CONFIG,
+    dataset: DatasetAdapter | None = None,
 ) -> list[tuple[str, str]]:
     """Translate the given directions and write per-direction JSONL files.
 
@@ -78,7 +111,15 @@ def run_translation(
 
     todo: list[tuple[str, str]] = []
     for src, tgt in all_directions:
-        if is_complete(direction_path(out, src, tgt)):
+        path = direction_path(out, src, tgt)
+        complete = (
+            adapter_translation_complete(
+                path, dataset.load_direction(src, tgt, limit=limit), src, tgt, dataset
+            )
+            if dataset is not None
+            else is_complete(path)
+        )
+        if complete:
             logger.info("[skip] %s-%s (already done)", src, tgt)
         else:
             todo.append((src, tgt))
@@ -90,7 +131,11 @@ def run_translation(
     iterator = tqdm(todo, desc="directions") if progress else todo
     translated: list[tuple[str, str]] = []
     for src, tgt in iterator:
-        pairs = load_direction(src, tgt, limit=limit, config=config)
+        pairs = (
+            dataset.load_direction(src, tgt, limit=limit)
+            if dataset is not None
+            else load_direction(src, tgt, limit=limit, config=config)
+        )
         if not pairs:
             logger.warning("[empty] %s-%s -- no rows in dataset", src, tgt)
             continue
@@ -118,6 +163,12 @@ def run_translation(
             }
             if pair.uniq_id is not None:
                 row["uniq_id"] = pair.uniq_id
+            if dataset is not None:
+                identity = dataset.metadata()
+                row["dataset_id"] = identity["name"]
+                row["dataset_split"] = identity["split"]
+            if pair.metadata:
+                row["dataset_metadata"] = dict(pair.metadata)
             # Skip the column entirely when empty: an empty dict serializes as
             # an empty struct, which pyarrow refuses to write to parquet during
             # aggregation.

@@ -216,6 +216,48 @@ The `manifest.json` written to every output dir records: `bouquet_eval` version,
 ---
 
 
+## Other datasets: local Parquet and the adapter interface
+
+The default remains `facebook/bouquet`. For a local parallel dataset, use:
+
+```bash
+bouquet-eval translate \
+    --dataset parquet \
+    --dataset-path /checkpoint/omnilingual/omt/shared/data/benchmarks/flores_pooled/v=20260527 \
+    --dataset-name flores_pooled_v20260527 \
+    --dataset-split devtest --bidirectional \
+    --languages-file scripts/flores_full/languages_64.txt \
+    --backend vllm --model YOUR_MODEL --all \
+    --output-dir /checkpoint/omnilingual/shared/omt/benchmark/flores-full/runs/YOUR_MODEL/devtest/
+```
+
+Required Parquet columns are `src_lang`, `tgt_lang`, `src_text`, `tgt_text`.
+A directory containing `split=dev`, `split=devtest`, etc. is supported without
+physical split columns; flat files must carry `split`. Only sentence-level
+translation is supported by this adapter. `--bidirectional` swaps each row's
+texts and language codes; don't use it when both directions are already explicit.
+`--languages-file` contains one exact variety code per line (comments allowed).
+Languages missing from the selected split are rejected rather than silently skipped.
+
+Use **a separate output directory per model, dataset version, and split**.
+Local-dataset resume verifies the saved source/reference/IDs and dataset identity
+before skipping a direction. A mismatched split or limit fails without overwriting
+outputs. Adding languages to the allow-list writes new directions alongside old ones.
+IDs become `split:id`, and dataset/split/domain provenance survives scoring.
+Concurrent shard workers append the run manifest under a file lock.
+
+For named prompts, supply `--prompt-fn bouquet_eval.prompt:make_named_prompt`
+and `--prompt-kwargs '{"names_file":"/path/to/language_names.json"}'`; this uses
+the same BOUQuET template with a complete, explicit variety-name lookup.
+Scoring and aggregation consume the saved translations as before, independently
+of the dataset loader. Language-ID labels need a separately documented mapping
+when the evaluation distinguishes dialects/regions that the LID model does not.
+
+Programmatic callers can implement `DatasetAdapter` (`list_directions`,
+`load_direction`, `metadata`) and pass `dataset=adapter` to `run_translation`.
+`BouquetDataset` and `ParquetDataset` are exported from `bouquet_eval`.
+The runner still accepts its original arguments unchanged.
+
 ## Custom translators (programmatic)
 
 `bouquet-eval` ships with two translator backends but the runner is happy with **any object** that implements:
@@ -299,6 +341,102 @@ bouquet-eval run \
 ```
 
 See the module docstring for details.
+
+### Option E: TranslateGemma with a permissive text template
+
+TranslateGemma's native template expects structured translation messages and a
+fixed language-code lookup. This opt-in adapter renders the translation
+instruction itself and passes a plain Gemma turn template to vLLM. It does not
+change the built-in backends or require OMT.
+
+```bash
+bouquet-eval translate \
+    --translator bouquet_eval.translators.translategemma:TranslateGemmaTranslator \
+    --translator-kwargs '{"model":"google/translategemma-4b-it","max_model_len":2048,"max_tokens":512,"temperature":0,"seed":0}' \
+    --prompt-fn bouquet_eval.translators.translategemma:translategemma_prompt \
+    --all --output-dir /tmp/bouquet-translategemma-4b/
+bouquet-eval score --output-dir /tmp/bouquet-translategemma-4b/
+```
+
+Use the 12B or 27B checkpoint by changing `model`. Pass vLLM settings such as
+`tensor_parallel_size` inside `--translator-kwargs`; custom translators do not
+receive the built-in backend flags. System prompts and reasoning parsers are
+not supported by this adapter. The checkpoint's native generation configuration
+supplies EOS/end-of-turn stopping.
+
+A small exact-code alias table reproduces native language names/codes for verified
+cases. Other languages retain their original BOUQuET names and codes, including
+script and dialect distinctions, without substitution by a supported relative.
+This bypasses template-level rejection, **not model-generated refusals**; those
+remain in the outputs and scores. The alias table is not an official support list.
+Use a fresh output directory for each prompt/model configuration and report this
+custom prompting policy when comparing scores.
+
+CPU tests require no model download. To additionally check token-for-token parity
+with the native template, set `TRANSLATEGEMMA_TOKENIZER` to a locally cached
+TranslateGemma tokenizer snapshot and run `pytest -m slow -k cached_native_token_parity`.
+
+### Option F: native Llama API
+
+This self-contained adapter uses the public `llama-api-client` SDK. Install
+its optional dependencies with `uv sync --extra llama --extra dev` or:
+
+```bash
+python3 -m pip install 'bouquet-eval[llama]'
+export LLAMA_API_KEY=...
+bouquet-eval translate \
+    --translator bouquet_eval.translators.llama_api:LlamaApiTranslator \
+    --translator-kwargs '{"model":"Llama-3.3-70B-Instruct","max_tokens":4096,"concurrency":10}' \
+    --src-lang eng_Latn --tgt-lang fra_Latn \
+    --output-dir /tmp/bouquet-llama-api/
+```
+
+For a single-sentence model/parameter smoke test, use the module CLI instead
+of the dataset pipeline:
+
+```bash
+python3 -m bouquet_eval.translators.llama_api \
+    --model Llama-3.3-70B-Instruct \
+    --text "Hello, how are you?" \
+    --src-lang eng_Latn --tgt-lang fra_Latn \
+    --temperature 0 --top-p none --top-k none --max-tokens 512
+```
+
+Only `--model` is required. The default sentence is "Hello, how are you?",
+translated from English to French. Sampling flags accept `none` or `null` to
+omit parameters. `--system-prompt`, `--timeout`, and `--max-retries` are also
+supported; smoke tests default to one attempt and a 60-second timeout.
+The command prints only the translation to stdout, reports errors to stderr,
+and exits nonzero on errors or empty responses. It does not load a dataset,
+score outputs, or write evaluation files.
+
+The default BOUQuET translation prompt is used unchanged. Supply a custom
+`--prompt-fn` as usual.
+`--prompt-fn` as usual. All adapter settings, including `system_prompt`, belong
+in `--translator-kwargs`; built-in flags such as `--temperature`, `--max-tokens`,
+`--system-prompt`, and `--concurrency` are not forwarded to custom translators.
+
+Defaults are `temperature=0`, `top_p=1`, `top_k=0`, `max_tokens=4096`,
+`concurrency=10`, `max_retries=10`, and `timeout=3600` seconds. The engine progress
+bar is disabled by default; set `show_progress=true` to enable it. The adapter's
+`max_tokens` becomes the native API's `max_completion_tokens`. Set sampling
+values to JSON `null` to omit unsupported parameters, for example
+`"top_p":null,"top_k":null` for a model that only accepts `temperature`.
+No API seed is sent.
+
+The local `LlamaApiConfig` and `LlamaApiEngine` handle authentication, retries,
+response extraction, and ordered results without internal packages. The API key
+is read from `LLAMA_API_KEY`, falling back to the `.llama_api_key` file in your
+home directory. Empty keys are rejected. The engine also supports async callers
+via `run_async(conversations)` and synchronous calls inside notebooks.
+
+`max_retries` is the total attempt budget (including the first request); SDK
+retries are disabled to avoid multiplying it. `timeout` covers generation and
+retry backoff after acquiring a concurrency slot, not time queued for a slot.
+**Requests that still fail become empty translations with a warning**; these
+remain in the saved outputs and are scored. Responses are stripped only at
+their outer whitespace. Missing API keys and engine-level errors still
+propagate. Use a fresh output directory per model/configuration.
 
 ---
 

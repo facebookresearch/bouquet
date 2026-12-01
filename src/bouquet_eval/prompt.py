@@ -51,6 +51,29 @@ def build_prompt(src_lang: str, tgt_lang: str, src_text: str) -> str:
     )
 
 
+def make_named_prompt(names_file: str) -> PromptFn:
+    """Default BOUQuET template with an explicit, versioned language-name map.
+
+    The map must cover both sides of every requested direction; missing names
+    fail instead of silently changing the experiment to raw-code prompting.
+    """
+    import json
+    from pathlib import Path
+
+    names = json.loads(Path(names_file).read_text())
+    if not isinstance(names, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in names.items()
+    ):
+        raise ValueError("Language names must be a JSON object mapping codes to non-empty names.")
+
+    def prompt(src_lang: str, tgt_lang: str, src_text: str) -> str:
+        return USER_TEMPLATE.format(
+            src_name=names[src_lang], tgt_name=names[tgt_lang], src_text=src_text
+        )
+
+    return prompt
+
+
 def build_prompts(
     src_lang: str,
     tgt_lang: str,

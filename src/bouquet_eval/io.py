@@ -108,6 +108,21 @@ def atomic_write_text(text: str, path: str | os.PathLike) -> None:
     _atomic_write(path, lambda tmp: Path(tmp).write_text(text))
 
 
+def append_json_history(path: str | os.PathLike, entry: dict) -> None:
+    """Atomic read/append/write protected from concurrent shard writers (POSIX)."""
+    import fcntl
+
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.with_suffix(p.suffix + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        history = json.loads(p.read_text()) if p.exists() else []
+        if not isinstance(history, list):
+            history = [history]
+        history.append(entry)
+        atomic_write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n", p)
+
+
 def parquet_has_columns(path: str | os.PathLike, required_cols: set[str]) -> bool:
     """True if ``path`` exists, is a valid parquet, and has every required column."""
     p = Path(path)

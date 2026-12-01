@@ -34,6 +34,7 @@ class Pair:
     src_text: str
     tgt_text: str
     uniq_id: str | None = None
+    metadata: dict[str, object] | None = None
 
 
 @lru_cache(maxsize=2)

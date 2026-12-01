@@ -17,6 +17,7 @@ Public API for programmatic use:
   ``--translator`` and ``--prompt-fn`` flags.
 """
 
+from bouquet_eval.datasets import BouquetDataset, DatasetAdapter, ParquetDataset
 from bouquet_eval.metaeval import metaevaluate, run_metric_scoring
 from bouquet_eval.prompt import PromptFn, load_prompt_fn_from_spec
 from bouquet_eval.runner import run_translation
@@ -25,6 +26,9 @@ from bouquet_eval.translate import TranslationResult, Translator, load_translato
 __version__ = "0.1.0"
 
 __all__ = [
+    "BouquetDataset",
+    "DatasetAdapter",
+    "ParquetDataset",
     "PromptFn",
     "TranslationResult",
     "Translator",
