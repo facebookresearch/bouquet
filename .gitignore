@@ -25,3 +25,5 @@ meta_runs/
 
 # ignoring uv.lock
 uv.lock
+
+scripts/flores_full
