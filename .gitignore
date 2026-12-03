@@ -18,6 +18,8 @@ htmlcov/
 # Project-local runs
 runs/
 meta_runs/
+runs_micro/
+runs_mini/
 *.tmp
 
 # env

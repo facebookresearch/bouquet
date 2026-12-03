@@ -314,7 +314,11 @@ class VllmChatTranslator:
 
 
 class OpenAIChatTranslator:
-    """Translates via any OpenAI-compatible /v1/chat/completions endpoint."""
+    """Translates via any OpenAI-compatible /v1/chat/completions endpoint.
+
+    ``show_progress`` enables a request-level bar for each ``translate`` call.
+    It defaults to false to avoid duplicating the runner's progress display.
+    """
 
     def __init__(
         self,
@@ -331,6 +335,7 @@ class OpenAIChatTranslator:
         max_retries: int = 5,
         timeout: float = 120.0,
         extra_body: dict | None = None,
+        show_progress: bool = False,
     ) -> None:
         from openai import OpenAI  # lazy import
 
@@ -347,6 +352,7 @@ class OpenAIChatTranslator:
         self.system_prompt = system_prompt
         self.concurrency = concurrency
         self.extra_body = extra_body
+        self.show_progress = show_progress
 
     def _one(self, prompt: str) -> str:
         msgs: list[dict] = []
@@ -365,12 +371,21 @@ class OpenAIChatTranslator:
         return (resp.choices[0].message.content or "").strip()
 
     def translate(self, prompts: list[str]) -> list[str]:
+        if not prompts:
+            return []
+        from tqdm.auto import tqdm
+
         out: list[str | None] = [None] * len(prompts)
         with ThreadPoolExecutor(max_workers=max(1, self.concurrency)) as pool:
             futures = {pool.submit(self._one, p): i for i, p in enumerate(prompts)}
-            for fut in as_completed(futures):
-                i = futures[fut]
-                out[i] = fut.result()
+            with tqdm(
+                total=len(prompts), desc="requests", disable=not self.show_progress
+            ) as progress:
+                for fut in as_completed(futures):
+                    try:
+                        out[futures[fut]] = fut.result()
+                    finally:
+                        progress.update(1)
         return [o or "" for o in out]
 
 

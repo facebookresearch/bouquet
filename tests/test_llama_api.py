@@ -53,6 +53,7 @@ def fake_sdk(monkeypatch):
     monkeypatch.setattr(sdk, "AsyncLlamaAPIClient", factory)
 
     def make_engine(**kwargs):
+        kwargs.setdefault("max_initial_failures", None)
         engine = llama_api.LlamaApiEngine(
             llama_api.LlamaApiConfig(model_name="model-id", show_progress=False, **kwargs)
         )
@@ -76,13 +77,14 @@ def test_defaults_and_public_loader(fake_engine):
     assert asdict(fake_engine.call_args.args[0]) == {
         "model_name": "Llama-3.3-70B-Instruct",
         "temperature": 0.0,
-        "top_p": 1.0,
+        "top_p": None,
         "top_k": 0,
         "max_tokens": 4096,
         "max_concurrency": 10,
         "max_retries": 10,
         "timeout": 3600.0,
         "show_progress": False,
+        "max_initial_failures": 3,
     }
     assert translator.translate(["Translate Hello."]) == ["Bonjour."]
 
@@ -101,6 +103,7 @@ def test_translator_settings_forwarded(fake_engine, sampling):
         max_retries=2,
         timeout=42.0,
         show_progress=True,
+        max_initial_failures=7,
     )
     assert asdict(fake_engine.call_args.args[0]) == {
         "model_name": "model-id",
@@ -112,6 +115,7 @@ def test_translator_settings_forwarded(fake_engine, sampling):
         "max_retries": 2,
         "timeout": 42.0,
         "show_progress": True,
+        "max_initial_failures": 7,
     }
     assert translator.system_prompt == "Only translate."
 
@@ -168,6 +172,8 @@ def test_sentence_smoke_defaults(fake_engine, capsys):
     assert config.max_retries == 1
     assert config.timeout == 60.0
     assert config.show_progress is False
+    assert config.top_p is None
+    assert config.max_initial_failures == 3
     captured = capsys.readouterr()
     assert captured.out == "Bonjour.\n"
     assert captured.err == ""
@@ -204,6 +210,8 @@ def test_sentence_smoke_parameters_and_prompt(fake_engine, capsys, omit):
                 "2",
                 "--timeout",
                 "15",
+                "--max-initial-failures",
+                "none" if omit else "2",
             ]
         )
         == 0
@@ -222,6 +230,7 @@ def test_sentence_smoke_parameters_and_prompt(fake_engine, capsys, omit):
     )
     assert config.max_retries == 2
     assert config.timeout == 15.0
+    assert config.max_initial_failures == (None if omit else 2)
     assert capsys.readouterr().out == "Bonjour.\n"
 
 
@@ -381,7 +390,7 @@ def test_engine_native_request_and_response(fake_sdk, omit_sampling):
     assert engine.run([conversation]) == [" Bonjour. "]
     expected = {"model": "model-id", "messages": conversation}
     if not omit_sampling:
-        expected.update(temperature=0.0, top_p=1.0, top_k=0, max_completion_tokens=4096)
+        expected.update(temperature=0.0, top_k=0, max_completion_tokens=4096)
     fake_sdk.create.assert_awaited_once_with(**expected)
     fake_sdk.factory.assert_called_once_with(
         api_key="test-key-not-a-real-credential", timeout=3600.0, max_retries=0
@@ -682,3 +691,281 @@ def test_cli_translation_and_manifest_without_network(tmp_path, monkeypatch, fak
     fake_engine.reset_mock()
     assert main(args) == 0
     fake_engine.assert_not_called()
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, False, 1.5, "3"])
+def test_invalid_startup_limit_rejected(limit):
+    with pytest.raises(ValueError, match="max_initial_failures must be a positive integer or None"):
+        llama_api.LlamaApiConfig(model_name="model-id", max_initial_failures=limit)
+
+
+@pytest.mark.parametrize("temperature, top_p", [(1.0, None), (None, 0.9), (None, None), (0.0, 0.0)])
+def test_sampling_parameters_omitted_independently(fake_sdk, temperature, top_p):
+    engine = fake_sdk.engine(temperature=temperature, top_p=top_p)
+    engine.run([[{"role": "user", "content": "source"}]])
+    request = fake_sdk.create.await_args.kwargs
+    for name, value in (("temperature", temperature), ("top_p", top_p)):
+        if value is None:
+            assert name not in request
+        else:
+            assert request[name] == value
+
+
+@pytest.mark.parametrize("limit, batch_size", [(1, 10), (3, 20), (5, 2)])
+def test_startup_aborts_without_submitting_suffix(fake_sdk, limit, batch_size):
+    error = ValueError("invalid request parameters")
+    fake_sdk.create.side_effect = error
+    engine = fake_sdk.engine(max_initial_failures=limit, max_concurrency=256)
+    conversations = [[{"role": "user", "content": str(index)}] for index in range(batch_size)]
+    attempted = min(limit, batch_size)
+    with pytest.raises(RuntimeError, match=f"all {attempted} initial requests failed") as caught:
+        engine.run(conversations)
+    assert fake_sdk.create.await_count == attempted
+    assert [call.kwargs["messages"] for call in fake_sdk.create.await_args_list] == conversations[
+        :attempted
+    ]
+    assert caught.value.__cause__ is error
+    assert "model-id" in str(caught.value)
+    assert f"batch of {batch_size}" in str(caught.value)
+    assert "max_initial_failures=None" in str(caught.value)
+    fake_sdk.context.__aexit__.assert_awaited_once()
+
+
+def test_default_startup_guard_reports_http_400(fake_sdk):
+    import httpx
+
+    request = httpx.Request("POST", "https://example.invalid/chat/completions")
+    error = fake_sdk.sdk.BadRequestError(
+        "temperature and top_p cannot both be specified",
+        response=httpx.Response(400, request=request),
+        body=None,
+    )
+    fake_sdk.create.side_effect = error
+    engine = llama_api.LlamaApiEngine(
+        llama_api.LlamaApiConfig(
+            model_name="model-id",
+            max_concurrency=256,
+            show_progress=False,
+        )
+    )
+    conversations = [[{"role": "user", "content": str(index)}] for index in range(20)]
+    with pytest.raises(RuntimeError, match="all 3 initial requests failed") as caught:
+        engine.run(conversations)
+    assert fake_sdk.create.await_count == 3
+    assert "BadRequestError" in str(caught.value)
+    assert "temperature and top_p" in str(caught.value)
+    assert caught.value.__cause__ is error
+    fake_sdk.context.__aexit__.assert_awaited_once()
+
+
+def test_startup_counts_exhausted_requests_not_retry_attempts(fake_sdk):
+    import httpcore
+
+    fake_sdk.create.side_effect = [
+        httpcore.ReadTimeout("transient"),
+        response("first"),
+        response("second"),
+    ]
+    engine = fake_sdk.engine(max_initial_failures=1, max_retries=2)
+    conversations = [[{"role": "user", "content": str(index)}] for index in range(2)]
+    assert engine.run(conversations) == ["first", "second"]
+    assert fake_sdk.create.await_count == 3
+    assert [call.kwargs["messages"] for call in fake_sdk.create.await_args_list] == [
+        conversations[0],
+        conversations[0],
+        conversations[1],
+    ]
+
+
+def test_exhausted_rate_limits_abort_startup(fake_sdk):
+    import httpx
+
+    error = fake_sdk.sdk.RateLimitError(
+        "rate limited",
+        response=httpx.Response(429, request=httpx.Request("POST", "https://example.invalid")),
+        body=None,
+    )
+    fake_sdk.create.side_effect = error
+    engine = fake_sdk.engine(max_initial_failures=2, max_retries=2)
+    with pytest.raises(RuntimeError, match="all 2 initial requests failed") as caught:
+        engine.run([[{"role": "user", "content": str(index)}] for index in range(10)])
+    assert fake_sdk.create.await_count == 4
+    assert caught.value.__cause__ is error
+
+
+@pytest.mark.parametrize(
+    "bad_response", [response(""), response(" \n"), response(None), SimpleNamespace()]
+)
+def test_empty_or_malformed_startup_response_aborts(fake_sdk, bad_response):
+    fake_sdk.create.return_value = bad_response
+    engine = fake_sdk.engine(max_initial_failures=1)
+    with pytest.raises(RuntimeError, match="all 1 initial requests failed") as caught:
+        engine.run([[{"role": "user", "content": "source"}]])
+    assert isinstance(caught.value.__cause__, (ValueError, AttributeError))
+    assert fake_sdk.create.await_count == 1
+    fake_sdk.context.__aexit__.assert_awaited_once()
+
+
+def test_startup_timeout_aborts_and_cancels_request(fake_sdk):
+    cancelled = []
+
+    async def slow_request(**kwargs):
+        try:
+            await asyncio.sleep(60)
+        finally:
+            cancelled.append(True)
+
+    fake_sdk.create.side_effect = slow_request
+    engine = fake_sdk.engine(max_initial_failures=1, timeout=0.01)
+    with pytest.raises(RuntimeError, match="TimeoutError"):
+        engine.run([[{"role": "user", "content": "source"}]])
+    assert cancelled == [True]
+    fake_sdk.context.__aexit__.assert_awaited_once()
+
+
+def test_startup_is_serial_then_suffix_is_concurrent_and_ordered(fake_sdk, monkeypatch, caplog):
+    import tqdm.auto
+
+    seen = []
+    active = 0
+    peak = 0
+    progress = MagicMock()
+    progress_context = MagicMock()
+    progress_context.__enter__.return_value = progress
+    monkeypatch.setattr(tqdm.auto, "tqdm", Mock(return_value=progress_context))
+
+    async def complete(messages, **kwargs):
+        nonlocal active, peak
+        name = messages[0]["content"]
+        seen.append(name)
+        if name == "0":
+            assert seen == ["0"]
+            raise ValueError("first input failed")
+        if name == "1":
+            assert seen == ["0", "1"]
+            return response("1")
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.sleep(0.01 if name == "2" else 0.001)
+            return response(name)
+        finally:
+            active -= 1
+
+    fake_sdk.create.side_effect = complete
+    engine = fake_sdk.engine(max_initial_failures=3, max_concurrency=2)
+    conversations = [[{"role": "user", "content": str(index)}] for index in range(5)]
+    assert engine.run(conversations) == ["", "1", "2", "3", "4"]
+    assert peak == 2
+    assert seen == ["0", "1", "2", "3", "4"]
+    assert fake_sdk.create.await_count == 5
+    assert progress.update.call_count == 5
+    assert all(call.args == (1,) for call in progress.update.call_args_list)
+    assert "1/5 conversations failed" in caplog.text
+    progress_context.__exit__.assert_called_once()
+    fake_sdk.context.__aexit__.assert_awaited_once()
+
+
+def test_startup_success_first_input_is_not_repeated(fake_sdk):
+    fake_sdk.create.side_effect = [response("first"), response("second"), response("third")]
+    engine = fake_sdk.engine(max_initial_failures=3)
+    conversations = [[{"role": "user", "content": str(index)}] for index in range(3)]
+    assert engine.run(conversations) == ["first", "second", "third"]
+    assert fake_sdk.create.await_count == 3
+    assert [call.kwargs["messages"] for call in fake_sdk.create.await_args_list] == conversations
+
+
+def test_startup_guard_rechecks_each_batch(fake_sdk):
+    fake_sdk.create.side_effect = [response("first batch"), ValueError("bad"), ValueError("bad")]
+    engine = fake_sdk.engine(max_initial_failures=2)
+    conversation = [{"role": "user", "content": "source"}]
+    assert engine.run([conversation]) == ["first batch"]
+    with pytest.raises(RuntimeError, match="all 2 initial requests failed"):
+        engine.run([conversation] * 5)
+    assert fake_sdk.create.await_count == 3
+    assert fake_sdk.context.__aexit__.await_count == 2
+
+
+def test_disabled_startup_guard_keeps_entirely_failed_results(fake_sdk):
+    fake_sdk.create.side_effect = ValueError("invalid request")
+    engine = fake_sdk.engine(max_initial_failures=None)
+    assert engine.run([[{"role": "user", "content": str(index)}] for index in range(5)]) == [""] * 5
+    assert fake_sdk.create.await_count == 5
+
+
+def test_startup_empty_batch_never_creates_client(fake_sdk):
+    engine = fake_sdk.engine(max_initial_failures=3)
+    assert engine.run([]) == []
+    assert asyncio.run(engine.run_async([])) == []
+    fake_sdk.factory.assert_not_called()
+
+
+def test_startup_cancellation_does_not_submit_suffix(fake_sdk):
+    cancelled = []
+
+    async def check_cancellation():
+        started = asyncio.Event()
+
+        async def complete(**kwargs):
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                cancelled.append(True)
+
+        fake_sdk.create.side_effect = complete
+        engine = fake_sdk.engine(max_initial_failures=3, max_concurrency=256)
+        task = asyncio.create_task(
+            engine.run_async([[{"role": "user", "content": str(index)}] for index in range(10)])
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(check_cancellation())
+    assert cancelled == [True]
+    assert fake_sdk.create.await_count == 1
+    fake_sdk.context.__aexit__.assert_awaited_once()
+
+
+def test_runner_startup_abort_preserves_outputs(tmp_path, monkeypatch, fake_sdk):
+    from bouquet_eval import run_translation
+    from bouquet_eval.io import write_jsonl
+
+    existing = tmp_path / "eng_Latn-fra_Latn.jsonl"
+    write_jsonl(
+        existing,
+        [
+            {
+                "src_lang": "eng_Latn",
+                "tgt_lang": "fra_Latn",
+                "src_text": "Hello.",
+                "ref_text": "Bonjour.",
+                "mt_text": "already translated",
+            }
+        ],
+    )
+    original = existing.read_bytes()
+    monkeypatch.setattr(
+        "bouquet_eval.data.load_direction",
+        lambda *args, **kwargs: [
+            Pair("Hello.", "Reference."),
+            Pair("Another.", "Other reference."),
+        ],
+    )
+    fake_sdk.create.side_effect = ValueError("invalid parameters")
+    translator = llama_api.LlamaApiTranslator(model="model-id", max_initial_failures=3)
+    with pytest.raises(RuntimeError, match="all 3 initial requests failed"):
+        run_translation(
+            translator,
+            [("eng_Latn", "fra_Latn"), ("eng_Latn", "deu_Latn"), ("eng_Latn", "spa_Latn")],
+            tmp_path,
+            progress=False,
+            batch_directions=True,
+        )
+    assert existing.read_bytes() == original
+    assert list(tmp_path.glob("*.jsonl")) == [existing]
+    assert not (tmp_path / "eng_Latn-deu_Latn.jsonl").exists()
+    assert not (tmp_path / "eng_Latn-spa_Latn.jsonl").exists()
+    assert fake_sdk.create.await_count == 3

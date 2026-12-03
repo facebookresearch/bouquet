@@ -73,6 +73,21 @@ bouquet-eval translate \
 
 `--base-url` lets you point at any compatible server (a local `vllm serve`, OpenRouter, Together, etc.).
 
+For request-level progress, use `OpenAIChatTranslator(show_progress=True)`
+programmatically, or load it through the custom-translator CLI:
+
+```bash
+bouquet-eval translate \
+    --translator bouquet_eval.translate:OpenAIChatTranslator \
+    --translator-kwargs '{"model":"YOUR_MODEL","concurrency":16,"show_progress":true}' \
+    --dataset-config benchmark_sentence_level_micro --all \
+    --output-dir /tmp/bouquet-openai-micro/
+```
+
+The `requests` bar advances once per completed request, not per retry or token.
+It is disabled by default. With a custom translator, pass endpoint and sampling
+settings inside `--translator-kwargs`; built-in backend flags are not forwarded.
+
 ### Translate whole paragraphs
 
 Add `--level=paragraph` to `translate` or `run` to use the
@@ -106,12 +121,28 @@ bouquet-eval run \
     --output-dir /tmp/bouquet-YOUR_MODEL-micro/
 ```
 
+Micro/mini automatically pool all unfinished selected directions into one
+translator call. Each prompt is still an independent translation request; the
+backend controls inference batch sizes and HTTP concurrency. Scoring already
+batches rows across directions. Filters, `--limit` (per direction), and `--shard`
+still work; each shard pools only its own directions. Use `--dataset-split dev`
+to select the development split instead of the default `test`.
+
+Full benchmarks retain direction-wise translation by default. Override with
+`--batch-directions` or `--no-batch-directions` on `translate` or `run`.
 `--dataset-config` also accepts the full sentence/paragraph benchmark names; an
-explicit `--level` must agree with the config.
+explicit `--level` must agree with the config. Programmatic callers can pass
+`batch_directions=True` to `run_translation`.
 
 Use a **separate output directory per model, config, split, and limit**. Explicit
 config runs verify dataset identity before resuming and do not adopt unlabelled
-existing outputs.
+existing outputs. Atomic per-direction files and the scoring workflow are
+unchanged. A pooled translation call writes its direction files only after the
+entire call succeeds, so an interrupted call must be retried. Mixing directions
+can change exact generations despite an identical seed. NLLB still groups its
+requests internally by language pair; pooled calls do not change that backend
+constraint. Micro is useful for pipeline smoke tests, not reliable per-language
+quality comparisons.
 
 ### Score the translations
 
@@ -430,18 +461,38 @@ and exits nonzero on errors or empty responses. It does not load a dataset,
 score outputs, or write evaluation files.
 
 The default BOUQuET translation prompt is used unchanged. Supply a custom
-`--prompt-fn` as usual.
 `--prompt-fn` as usual. All adapter settings, including `system_prompt`, belong
 in `--translator-kwargs`; built-in flags such as `--temperature`, `--max-tokens`,
 `--system-prompt`, and `--concurrency` are not forwarded to custom translators.
 
-Defaults are `temperature=0`, `top_p=1`, `top_k=0`, `max_tokens=4096`,
+Defaults are `temperature=0`, `top_p=null`, `top_k=0`, `max_tokens=4096`,
 `concurrency=10`, `max_retries=10`, and `timeout=3600` seconds. The engine progress
 bar is disabled by default; set `show_progress=true` to enable it. The adapter's
 `max_tokens` becomes the native API's `max_completion_tokens`. Set sampling
 values to JSON `null` to omit unsupported parameters, for example
 `"top_p":null,"top_k":null` for a model that only accepts `temperature`.
-No API seed is sent.
+`top_p` is omitted by default so models that reject `temperature` together with
+`top_p` can accept the request. Set either parameter to `null` to omit it;
+explicit numeric values are sent unchanged. No API seed is sent.
+
+Each batch starts with a sequential check of real inputs before using full
+concurrency. The first nonempty successful response starts the remaining
+requests; already attempted inputs are not repeated. If all first
+`min(max_initial_failures, batch_size)` inputs fail after their retries, the
+engine raises with the first error and does not submit the rest of the batch.
+Empty or whitespace-only responses also count as startup failures.
+
+`max_initial_failures` defaults to `3`. Change it inside `--translator-kwargs`,
+or set it to JSON `null` to disable the check and retain the old empty-string
+fallback for entirely failed batches. The smoke CLI accepts the same setting
+as `--max-initial-failures`, including `none`/`null` to disable it. Checks apply
+per batch; isolated failures after startup succeeds still become empty strings.
+
+The runner writes direction files only after a translator call returns, so an
+aborted batch creates no new translation files. A manifest may already exist,
+and previously completed directions are left untouched. Existing runs with
+empty translations are still considered completed by resume; retry them in a
+fresh output directory. No existing run is automatically repaired or removed.
 
 The local `LlamaApiConfig` and `LlamaApiEngine` handle authentication, retries,
 response extraction, and ordered results without internal packages. The API key
@@ -452,9 +503,9 @@ via `run_async(conversations)` and synchronous calls inside notebooks.
 `max_retries` is the total attempt budget (including the first request); SDK
 retries are disabled to avoid multiplying it. `timeout` covers generation and
 retry backoff after acquiring a concurrency slot, not time queued for a slot.
-**Requests that still fail become empty translations with a warning**; these
-remain in the saved outputs and are scored. Responses are stripped only at
-their outer whitespace. Missing API keys and engine-level errors still
+**After startup succeeds, requests that still fail become empty translations
+with a warning**; these remain in the saved outputs and are scored. Responses
+are stripped only at their outer whitespace. Missing API keys and engine-level errors still
 propagate. Use a fresh output directory per model/configuration.
 
 ---

@@ -86,10 +86,14 @@ def run_translation(
     prompt_fn: PromptFn | None = None,
     config: str = DEFAULT_CONFIG,
     dataset: DatasetAdapter | None = None,
+    batch_directions: bool = False,
 ) -> list[tuple[str, str]]:
     """Translate the given directions and write per-direction JSONL files.
 
     ``config`` selects the full or sampled BOUQuET benchmark configuration.
+    ``batch_directions`` pools unfinished directions into one translator call;
+    backends still control actual inference batches and concurrency. Direction
+    files are checkpointed only after that call returns successfully.
     Each source text is translated intact. Use separate output directories for
     different configs; resume identifies existing output by direction only.
 
@@ -132,18 +136,30 @@ def run_translation(
         logger.info("All %d direction(s) already complete.", len(all_directions))
         return []
 
-    iterator = tqdm(todo, desc="directions") if progress else todo
+    batches = [todo] if batch_directions else [[direction] for direction in todo]
+    iterator = (
+        tqdm(batches, desc="batches" if batch_directions else "directions") if progress else batches
+    )
     translated: list[tuple[str, str]] = []
-    for src, tgt in iterator:
-        pairs = (
-            dataset.load_direction(src, tgt, limit=limit)
-            if dataset is not None
-            else load_direction(src, tgt, limit=limit, config=config)
-        )
-        if not pairs:
-            logger.warning("[empty] %s-%s -- no rows in dataset", src, tgt)
+    identity = dataset.metadata() if dataset is not None else None
+    for batch in iterator:
+        pending = []
+        prompts = []
+        for src, tgt in batch:
+            pairs = (
+                dataset.load_direction(src, tgt, limit=limit)
+                if dataset is not None
+                else load_direction(src, tgt, limit=limit, config=config)
+            )
+            if not pairs:
+                logger.warning("[empty] %s-%s -- no rows in dataset", src, tgt)
+                continue
+            pending.append((src, tgt, pairs))
+            prompts.extend(
+                build_prompts(src, tgt, [p.src_text for p in pairs], prompt_fn=prompt_fn)
+            )
+        if not prompts:
             continue
-        prompts = build_prompts(src, tgt, [p.src_text for p in pairs], prompt_fn=prompt_fn)
         # Translators return either bare strings or TranslationResult instances;
         # the latter lets backends attach per-row metadata (e.g. Harmony's
         # analysis-channel reasoning) that we merge into the JSONL row.
@@ -151,38 +167,39 @@ def run_translation(
         if len(raw) != len(prompts):
             raise RuntimeError(
                 f"Translator returned {len(raw)} outputs for "
-                f"{len(prompts)} prompts on direction {src}-{tgt}."
+                f"{len(prompts)} prompts across {len(pending)} direction(s)."
             )
         results = [
             r if isinstance(r, TranslationResult) else TranslationResult(text=r) for r in raw
         ]
-        rows = []
-        for pair, result in zip(pairs, results, strict=True):
-            row = {
-                "src_lang": src,
-                "tgt_lang": tgt,
-                "src_text": pair.src_text,
-                "ref_text": pair.tgt_text,
-                "mt_text": result.text,
-            }
-            if pair.uniq_id is not None:
-                row["uniq_id"] = pair.uniq_id
-            if dataset is not None:
-                identity = dataset.metadata()
-                row["dataset_id"] = identity["name"]
-                row["dataset_split"] = identity["split"]
-                if identity.get("config") is not None:
-                    row["dataset_config"] = identity["config"]
-            if pair.metadata:
-                row["dataset_metadata"] = dict(pair.metadata)
-            # Skip the column entirely when empty: an empty dict serializes as
-            # an empty struct, which pyarrow refuses to write to parquet during
-            # aggregation.
-            if result.metadata:
-                row["metadata"] = dict(result.metadata)
-            rows.append(row)
-        write_jsonl(direction_path(out, src, tgt), rows)
-        translated.append((src, tgt))
-        logger.info("[done] %s-%s (%d rows)", src, tgt, len(rows))
+        offset = 0
+        for src, tgt, pairs in pending:
+            direction_results = results[offset : offset + len(pairs)]
+            offset += len(pairs)
+            rows = []
+            for pair, result in zip(pairs, direction_results, strict=True):
+                row = {
+                    "src_lang": src,
+                    "tgt_lang": tgt,
+                    "src_text": pair.src_text,
+                    "ref_text": pair.tgt_text,
+                    "mt_text": result.text,
+                }
+                if pair.uniq_id is not None:
+                    row["uniq_id"] = pair.uniq_id
+                if identity is not None:
+                    row["dataset_id"] = identity["name"]
+                    row["dataset_split"] = identity["split"]
+                    if identity.get("config") is not None:
+                        row["dataset_config"] = identity["config"]
+                if pair.metadata:
+                    row["dataset_metadata"] = dict(pair.metadata)
+                # Empty dicts serialize as empty structs, which pyarrow cannot persist.
+                if result.metadata:
+                    row["metadata"] = dict(result.metadata)
+                rows.append(row)
+            write_jsonl(direction_path(out, src, tgt), rows)
+            translated.append((src, tgt))
+            logger.info("[done] %s-%s (%d rows)", src, tgt, len(rows))
 
     return translated

@@ -7,7 +7,8 @@
 Install the ``llama`` extra and load the translator with
 ``--translator bouquet_eval.translators.llama_api:LlamaApiTranslator``.
 API dependencies are imported only when constructing an engine. No internal
-packages are required. Failed conversations produce empty strings with a
+packages are required. A sequential startup check aborts entirely failing
+batches before full concurrency. Later failures produce empty strings with a
 warning, preserving input order and batch length.
 """
 
@@ -45,17 +46,20 @@ class LlamaApiConfig:
     ``max_retries`` is the total attempt budget, including the initial request.
     ``timeout`` bounds each conversation's generation and retry backoff after
     it acquires a concurrency slot; waiting for a slot does not count against it.
+    ``max_initial_failures`` limits sequential startup checks before full
+    concurrency; None disables the check.
     """
 
     model_name: str
     temperature: float | None = 0.0
     top_k: int | None = 0
-    top_p: float | None = 1.0
+    top_p: float | None = None
     max_tokens: int | None = 4096
     timeout: float = 3600.0
     max_retries: int = 10
     max_concurrency: int = 10
     show_progress: bool = True
+    max_initial_failures: int | None = 3
 
     def __post_init__(self) -> None:
         if self.max_concurrency < 1:
@@ -64,15 +68,21 @@ class LlamaApiConfig:
             raise ValueError("max_retries must be at least 1 (the initial attempt).")
         if self.timeout <= 0:
             raise ValueError("timeout must be positive.")
+        if self.max_initial_failures is not None and (
+            isinstance(self.max_initial_failures, bool)
+            or not isinstance(self.max_initial_failures, int)
+            or self.max_initial_failures < 1
+        ):
+            raise ValueError("max_initial_failures must be a positive integer or None.")
 
 
 class LlamaApiEngine:
     """Run chat conversations with bounded concurrency and transient retries.
 
     The async method and synchronous wrapper both return one response string
-    per conversation. Individual request failures become empty strings with a
-    warning. Configuration, authentication, and client initialization errors
-    propagate to the caller.
+    per conversation after a successful startup check. An entirely failing
+    startup raises; later request failures become empty strings with a warning.
+    Configuration, missing keys, and client initialization errors also propagate.
     """
 
     def __init__(self, config: LlamaApiConfig) -> None:
@@ -165,12 +175,39 @@ class LlamaApiEngine:
             api_key=self.api_key, timeout=self.config.timeout, max_retries=0
         ) as client:
             with tqdm(total=len(conversations), disable=not self.config.show_progress) as progress:
-                results = await asyncio.gather(
-                    *(
-                        self._run_single(client, semaphore, conversation, progress)
-                        for conversation in conversations
-                    ),
-                    return_exceptions=True,
+                results = []
+                if self.config.max_initial_failures is not None:
+                    # Validate real inputs before submitting the concurrent suffix.
+                    for conversation in conversations[: self.config.max_initial_failures]:
+                        try:
+                            text = await self._run_single(client, semaphore, conversation, progress)
+                            if not text.strip():
+                                raise ValueError(
+                                    "Llama API returned an empty translation during startup."
+                                )
+                        except Exception as error:
+                            results.append(error)
+                        else:
+                            results.append(text)
+                            break
+                    else:
+                        first_error = results[0]
+                        raise RuntimeError(
+                            f"Llama API startup failed for model {self.config.model_name!r}: "
+                            f"all {len(results)} initial requests failed. Aborting batch of "
+                            f"{len(conversations)} conversations before full concurrency. "
+                            f"First failure: {type(first_error).__name__}: {first_error}. "
+                            "Check the model and request settings; set max_initial_failures=None "
+                            "to disable the startup check."
+                        ) from first_error
+                results.extend(
+                    await asyncio.gather(
+                        *(
+                            self._run_single(client, semaphore, conversation, progress)
+                            for conversation in conversations[len(results) :]
+                        ),
+                        return_exceptions=True,
+                    )
                 )
 
         failures = [
@@ -216,13 +253,14 @@ class LlamaApiTranslator:
         model: str,
         system_prompt: str = "",
         temperature: float | None = 0.0,
-        top_p: float | None = 1.0,
+        top_p: float | None = None,
         top_k: int | None = 0,
         max_tokens: int | None = 4096,
         concurrency: int = 10,
         max_retries: int = 10,
         timeout: float = 3600.0,
         show_progress: bool = False,
+        max_initial_failures: int | None = 3,
     ) -> None:
         config = LlamaApiConfig(
             model_name=model,
@@ -234,6 +272,7 @@ class LlamaApiTranslator:
             max_retries=max_retries,
             timeout=timeout,
             show_progress=show_progress,
+            max_initial_failures=max_initial_failures,
         )
         self.system_prompt = system_prompt
         self._engine = LlamaApiEngine(config)
@@ -276,12 +315,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tgt-lang", default="fra_Latn", help="Target language code or name.")
     parser.add_argument("--system-prompt", default="")
     parser.add_argument("--temperature", type=_optional_float, default=0.0)
-    parser.add_argument("--top-p", type=_optional_float, default=1.0)
+    parser.add_argument("--top-p", type=_optional_float, default=None)
     parser.add_argument("--top-k", type=_optional_int, default=0)
     parser.add_argument("--max-tokens", type=_optional_int, default=4096)
     parser.add_argument("--max-retries", type=int, default=1, help="Total attempts (default: 1).")
     parser.add_argument(
         "--timeout", type=float, default=60.0, help="Timeout in seconds (default: 60)."
+    )
+    parser.add_argument(
+        "--max-initial-failures",
+        type=_optional_int,
+        default=3,
+        help="Abort after this many failed startup inputs; none disables the check (default: 3).",
     )
     parser.epilog = "Use 'none' or 'null' for sampling settings to omit them from the API request."
     args = parser.parse_args(argv)
@@ -302,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             concurrency=1,
             show_progress=False,
+            max_initial_failures=args.max_initial_failures,
         )
         translation = translator.translate([build_prompt(args.src_lang, args.tgt_lang, args.text)])[
             0

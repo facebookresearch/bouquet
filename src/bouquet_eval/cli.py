@@ -118,6 +118,13 @@ def _add_translate_args(p: argparse.ArgumentParser) -> None:
         help="BOUQuET benchmark config; defaults to the full benchmark at --level.",
     )
     p.add_argument(
+        "--batch-directions",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Translate unfinished directions together (default: enabled for micro/mini, "
+        "disabled for full benchmarks). Backends manage inference batching/concurrency.",
+    )
+    p.add_argument(
         "--bidirectional", action="store_true", help="Also translate reversed local pairs."
     )
     p.add_argument("--languages-file", help="UTF-8 allow-list: one exact language code per line.")
@@ -336,10 +343,10 @@ def _apply_shard(items: list, shard: str | None) -> list:
 
 
 def _resolve_translation_settings(args) -> str:
-    """Resolve config and effective translation level once."""
+    """Resolve config, effective level, and automatic direction batching once."""
     if hasattr(args, "_translation_config"):
         return args._translation_config
-    from bouquet_eval.data import BENCHMARK_CONFIG_LEVELS, config_for_level
+    from bouquet_eval.data import BENCHMARK_CONFIG_LEVELS, SAMPLED_CONFIGS, config_for_level
 
     config = getattr(args, "dataset_config", None)
     level = getattr(args, "level", None)
@@ -354,6 +361,10 @@ def _resolve_translation_settings(args) -> str:
         level = level or "sentence"
         config = config_for_level(level)
     args.level = level
+    if getattr(args, "batch_directions", None) is None:
+        args.batch_directions = (
+            getattr(args, "dataset", "bouquet") == "bouquet" and config in SAMPLED_CONFIGS
+        )
     args._translation_config = config
     return config
 
@@ -590,6 +601,7 @@ def _write_manifest(
 
         entry.update(
             {
+                "batch_directions": bool(getattr(args, "batch_directions", False)),
                 "dataset_config_explicit": bool(getattr(args, "dataset_config", None)),
                 "backend": getattr(args, "backend", None),
                 "model": getattr(args, "model", None),
@@ -751,6 +763,7 @@ def _do_translate(args) -> list[tuple[str, str]]:
         prompt_fn=prompt_fn,
         config=config,
         dataset=adapter,
+        batch_directions=args.batch_directions,
     )
     return directions
 

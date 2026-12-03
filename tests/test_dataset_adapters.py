@@ -115,6 +115,7 @@ def test_bouquet_adapter_rejects_other_config_even_with_identical_pairs(
             tmp_path,
             dataset=BouquetDataset(config),
             progress=False,
+            batch_directions=True,
         )
     assert path.read_bytes() == before
 
