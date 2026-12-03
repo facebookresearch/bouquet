@@ -18,6 +18,13 @@ from functools import lru_cache
 DATASET_NAME = "facebook/bouquet"
 DEFAULT_CONFIG = "benchmark_sentence_level"
 DEFAULT_SPLIT = "test"
+BENCHMARK_CONFIG_LEVELS = {
+    DEFAULT_CONFIG: "sentence",
+    "benchmark_paragraph_level": "paragraph",
+    "benchmark_sentence_level_micro": "sentence",
+    "benchmark_sentence_level_mini": "sentence",
+}
+SAMPLED_CONFIGS = frozenset({"benchmark_sentence_level_micro", "benchmark_sentence_level_mini"})
 
 
 def config_for_level(level: str = "sentence") -> str:

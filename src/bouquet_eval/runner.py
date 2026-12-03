@@ -44,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 def adapter_translation_complete(path, pairs, src, tgt, dataset: DatasetAdapter) -> bool:
     """Strict resume validation for external data; adding new directions is safe."""
+    from bouquet_eval.data import SAMPLED_CONFIGS
     from bouquet_eval.io import is_complete, read_jsonl
 
     if not is_complete(path):
@@ -62,6 +63,9 @@ def adapter_translation_complete(path, pairs, src, tgt, dataset: DatasetAdapter)
                 "dataset_id": identity["name"],
                 "dataset_split": identity["split"],
             }
+            # Older full-benchmark adapter outputs predate config provenance.
+            if identity.get("config") in SAMPLED_CONFIGS or "dataset_config" in row:
+                expected["dataset_config"] = identity.get("config")
             if any(row.get(k) != v for k, v in expected.items()):
                 valid = False
                 break
@@ -85,7 +89,7 @@ def run_translation(
 ) -> list[tuple[str, str]]:
     """Translate the given directions and write per-direction JSONL files.
 
-    ``config`` selects the sentence-level (default) or paragraph-level dataset.
+    ``config`` selects the full or sampled BOUQuET benchmark configuration.
     Each source text is translated intact. Use separate output directories for
     different configs; resume identifies existing output by direction only.
 
@@ -167,6 +171,8 @@ def run_translation(
                 identity = dataset.metadata()
                 row["dataset_id"] = identity["name"]
                 row["dataset_split"] = identity["split"]
+                if identity.get("config") is not None:
+                    row["dataset_config"] = identity["config"]
             if pair.metadata:
                 row["dataset_metadata"] = dict(pair.metadata)
             # Skip the column entirely when empty: an empty dict serializes as

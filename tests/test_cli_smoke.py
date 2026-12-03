@@ -213,6 +213,56 @@ def test_cli_translation_level_and_ids(tmp_path, monkeypatch, cmd, level, select
             assert scored["chrfpp"].tolist() == pytest.approx([100.0])
 
 
+def test_explicit_full_config_guard_survives_implicit_resume(tmp_path, monkeypatch):
+    from datasets import Dataset
+
+    from bouquet_eval import data
+    from bouquet_eval.cli import main
+
+    ds = Dataset.from_list(
+        [
+            {
+                "src_lang": "eng_Latn",
+                "tgt_lang": "fra_Latn",
+                "src_text": text,
+                "tgt_text": text,
+                "uniq_id": f"P{i}",
+            }
+            for i, text in enumerate(["first", "second"])
+        ]
+    )
+    monkeypatch.setattr(data, "_load_full", lambda **kw: ds)
+    monkeypatch.setattr(
+        "bouquet_eval.translate.make_translator", lambda *a, **kw: _EchoTranslator()
+    )
+    monkeypatch.setattr("bouquet_eval.translate.seed_everything", lambda seed: None)
+    data._direction_index.cache_clear()
+    base = [
+        "translate",
+        "--backend",
+        "vllm",
+        "--model",
+        "fake",
+        "--all",
+        "--output-dir",
+        str(tmp_path),
+    ]
+    try:
+        assert main(base + ["--dataset-config", "benchmark_sentence_level", "--limit", "1"]) == 0
+        before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+
+        def fail(*args, **kwargs):
+            raise AssertionError("identity mismatch must fail before loading a model")
+
+        monkeypatch.setattr("bouquet_eval.translate.make_translator", fail)
+        with pytest.raises(ValueError, match="dataset/config/split/limit"):
+            main(base)
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+        assert main(base + ["--limit", "1"]) == 0
+    finally:
+        data._direction_index.cache_clear()
+
+
 @pytest.mark.parametrize("cmd", ["translate", "run"])
 def test_cli_rejects_unknown_level(tmp_path, cmd):
     from bouquet_eval.cli import build_parser

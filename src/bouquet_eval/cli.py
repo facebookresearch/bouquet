@@ -110,6 +110,13 @@ def _add_translate_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--dataset-path", help="Local Parquet file or dataset directory.")
     p.add_argument("--dataset-split", help="Explicit split (required for local Parquet).")
     p.add_argument("--dataset-name", help="Versioned dataset name recorded in outputs.")
+    from bouquet_eval.data import BENCHMARK_CONFIG_LEVELS
+
+    p.add_argument(
+        "--dataset-config",
+        choices=tuple(BENCHMARK_CONFIG_LEVELS),
+        help="BOUQuET benchmark config; defaults to the full benchmark at --level.",
+    )
     p.add_argument(
         "--bidirectional", action="store_true", help="Also translate reversed local pairs."
     )
@@ -117,7 +124,7 @@ def _add_translate_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--level",
         choices=["sentence", "paragraph"],
-        default="sentence",
+        default=None,
         help="Translation unit (default: sentence). Use a separate output directory for each level.",
     )
     p.add_argument(
@@ -328,11 +335,34 @@ def _apply_shard(items: list, shard: str | None) -> list:
     return sliced
 
 
+def _resolve_translation_settings(args) -> str:
+    """Resolve config and effective translation level once."""
+    if hasattr(args, "_translation_config"):
+        return args._translation_config
+    from bouquet_eval.data import BENCHMARK_CONFIG_LEVELS, config_for_level
+
+    config = getattr(args, "dataset_config", None)
+    level = getattr(args, "level", None)
+    if config:
+        if getattr(args, "dataset", "bouquet") != "bouquet":
+            raise SystemExit("--dataset-config requires --dataset bouquet.")
+        expected_level = BENCHMARK_CONFIG_LEVELS[config]
+        if level is not None and level != expected_level:
+            raise SystemExit(f"--level {level} conflicts with --dataset-config {config}.")
+        level = expected_level
+    else:
+        level = level or "sentence"
+        config = config_for_level(level)
+    args.level = level
+    args._translation_config = config
+    return config
+
+
 def _build_dataset(args):
     """Resolve the dataset once; keep the legacy default loader path unchanged."""
+    config = _resolve_translation_settings(args)
     if hasattr(args, "_dataset_adapter"):
         return args._dataset_adapter
-    from bouquet_eval.data import config_for_level
     from bouquet_eval.datasets import BouquetDataset, ParquetDataset
 
     kind = getattr(args, "dataset", "bouquet")
@@ -343,8 +373,8 @@ def _build_dataset(args):
             )
         split = getattr(args, "dataset_split", None)
         adapter = (
-            BouquetDataset(config_for_level(getattr(args, "level", "sentence")), split)
-            if split
+            BouquetDataset(config=config, **({"split": split} if split else {}))
+            if split or getattr(args, "dataset_config", None)
             else None
         )
     else:
@@ -372,13 +402,13 @@ def _build_dataset(args):
 
 def _resolve_directions_for_translate(args) -> list[tuple[str, str]]:
     """Translate uses the selected dataset's direction index."""
-    from bouquet_eval.data import config_for_level, select_directions
+    from bouquet_eval.data import select_directions
     from bouquet_eval.datasets import select_adapter_directions
 
     adapter = _build_dataset(args)
     if adapter is not None:
         return _resolve_selected_directions(args, partial(select_adapter_directions, adapter))
-    config = config_for_level(getattr(args, "level", "sentence"))
+    config = _resolve_translation_settings(args)
     return _resolve_selected_directions(args, partial(select_directions, config=config))
 
 
@@ -542,7 +572,7 @@ def _write_manifest(
     }
 
     if phase == "translate":
-        from bouquet_eval.data import DATASET_NAME, DEFAULT_SPLIT, config_for_level
+        from bouquet_eval.data import DATASET_NAME, DEFAULT_SPLIT
         from bouquet_eval.prompt import USER_TEMPLATE
 
         parsed_translator_kwargs = None
@@ -560,6 +590,7 @@ def _write_manifest(
 
         entry.update(
             {
+                "dataset_config_explicit": bool(getattr(args, "dataset_config", None)),
                 "backend": getattr(args, "backend", None),
                 "model": getattr(args, "model", None),
                 "translator": getattr(args, "translator", None),
@@ -578,7 +609,7 @@ def _write_manifest(
                 "prompt_template": None if getattr(args, "prompt_fn", None) else USER_TEMPLATE,
                 "dataset": {
                     "name": DATASET_NAME,
-                    "config": config_for_level(getattr(args, "level", "sentence")),
+                    "config": _resolve_translation_settings(args),
                     "level": getattr(args, "level", "sentence"),
                     "split": DEFAULT_SPLIT,
                     "limit": getattr(args, "limit", None),
@@ -619,19 +650,71 @@ def _write_manifest(
         }
     from bouquet_eval.io import append_json_history
 
-    append_json_history(output_dir / "manifest.json", entry)
+    append_json_history(
+        output_dir / "manifest.json",
+        entry,
+        validate=(
+            partial(_validate_translation_history, args, output_dir)
+            if phase == "translate"
+            else None
+        ),
+    )
 
 
 # ---------------------------- subcommands --------------------------------- #
 
 
+def _validate_translation_history(args, output_dir: Path, history: list[dict]) -> None:
+    """Protect explicit/sampled configs without changing ordinary legacy resume."""
+    from bouquet_eval.data import DATASET_NAME, DEFAULT_SPLIT, SAMPLED_CONFIGS
+
+    translations = [entry for entry in history if entry.get("phase") == "translate"]
+    previous = [entry.get("dataset", {}) for entry in translations]
+    guarded = getattr(args, "dataset_config", None) or any(
+        entry.get("dataset_config_explicit")
+        or entry.get("dataset", {}).get("config") in SAMPLED_CONFIGS
+        for entry in translations
+    )
+    if not guarded:
+        return
+    adapter = _build_dataset(args)
+    identity = (
+        adapter.metadata()
+        if adapter is not None
+        else {
+            "name": DATASET_NAME,
+            "config": _resolve_translation_settings(args),
+            "split": DEFAULT_SPLIT,
+        }
+    ) | {"limit": getattr(args, "limit", None)}
+    fields = ("name", "config", "split", "limit")
+    if any(any(old.get(key) != identity.get(key) for key in fields) for old in previous):
+        raise ValueError(
+            f"Existing run at {output_dir} has a different dataset/config/split/limit. "
+            "Use a separate output directory; outputs were not overwritten."
+        )
+    if not previous and any(
+        any(output_dir.glob(pattern))
+        for pattern in ("*-*.jsonl", "*-*.scored.parquet", "scores.csv", "scored_rows.parquet")
+    ):
+        raise ValueError(
+            f"Cannot establish the dataset identity of existing outputs at {output_dir}. "
+            "Use a separate output directory; outputs were not overwritten."
+        )
+
+
 def _do_translate(args) -> list[tuple[str, str]]:
-    from bouquet_eval.data import config_for_level
     from bouquet_eval.io import direction_path, is_complete
     from bouquet_eval.runner import run_translation
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    config = _resolve_translation_settings(args)
+    manifest = output_dir / "manifest.json"
+    history = json.loads(manifest.read_text()) if manifest.exists() else []
+    _validate_translation_history(
+        args, output_dir, history if isinstance(history, list) else [history]
+    )
     directions = _resolve_directions_for_translate(args)
     logger.info("Resolved %d direction(s).", len(directions))
 
@@ -656,16 +739,17 @@ def _do_translate(args) -> list[tuple[str, str]]:
         logger.info("All directions already complete.")
         return directions
 
+    # Claim/validate the config under the manifest lock before constructing the model.
+    _write_manifest(args, output_dir, directions, phase="translate")
     translator = _build_translator(args)
     prompt_fn = _build_prompt_fn(args)
-    _write_manifest(args, output_dir, directions, phase="translate")
     run_translation(
         translator=translator,
         directions=todo,
         output_dir=output_dir,
         limit=args.limit,
         prompt_fn=prompt_fn,
-        config=config_for_level(getattr(args, "level", "sentence")),
+        config=config,
         dataset=adapter,
     )
     return directions

@@ -108,7 +108,7 @@ def atomic_write_text(text: str, path: str | os.PathLike) -> None:
     _atomic_write(path, lambda tmp: Path(tmp).write_text(text))
 
 
-def append_json_history(path: str | os.PathLike, entry: dict) -> None:
+def append_json_history(path: str | os.PathLike, entry: dict, *, validate=None) -> None:
     """Atomic read/append/write protected from concurrent shard writers (POSIX)."""
     import fcntl
 
@@ -119,6 +119,8 @@ def append_json_history(path: str | os.PathLike, entry: dict) -> None:
         history = json.loads(p.read_text()) if p.exists() else []
         if not isinstance(history, list):
             history = [history]
+        if validate is not None:
+            validate(history)
         history.append(entry)
         atomic_write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n", p)
 

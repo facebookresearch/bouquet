@@ -94,6 +94,25 @@ files, not the dataset configuration, and would reuse existing sentence outputs.
 Paragraphs may need larger `--max-tokens` and, for vLLM, `--max-model-len` values.
 Scoring reads the saved texts, so `score` and `aggregate` need no level flag.
 
+### Run the micro or mini benchmark
+
+Select `benchmark_sentence_level_micro` (one pair per direction) or
+`benchmark_sentence_level_mini` (ten pairs per direction) with `--dataset-config`:
+
+```bash
+bouquet-eval run \
+    --dataset-config benchmark_sentence_level_micro \
+    --backend openai --model YOUR_MODEL --all \
+    --output-dir /tmp/bouquet-YOUR_MODEL-micro/
+```
+
+`--dataset-config` also accepts the full sentence/paragraph benchmark names; an
+explicit `--level` must agree with the config.
+
+Use a **separate output directory per model, config, split, and limit**. Explicit
+config runs verify dataset identity before resuming and do not adopt unlabelled
+existing outputs.
+
 ### Score the translations
 
 ```bash

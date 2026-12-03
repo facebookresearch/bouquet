@@ -56,6 +56,69 @@ def test_protocol_and_default_bouquet():
     assert BouquetDataset().metadata()["name"] == "facebook/bouquet"
 
 
+def test_bouquet_adapter_resumes_older_full_outputs(tmp_path, monkeypatch):
+    """Full adapter outputs written before config provenance remain resumable."""
+    from bouquet_eval.io import write_jsonl
+
+    pairs = [Pair("source", "reference", "P1")]
+    monkeypatch.setattr("bouquet_eval.data.load_direction", lambda *a, **kw: pairs)
+    dataset = BouquetDataset()
+    write_jsonl(
+        tmp_path / "eng_Latn-fra_Latn.jsonl",
+        [
+            {
+                "src_lang": "eng_Latn",
+                "tgt_lang": "fra_Latn",
+                "src_text": "source",
+                "ref_text": "reference",
+                "mt_text": "translation",
+                "uniq_id": "P1",
+                "dataset_id": "facebook/bouquet",
+                "dataset_split": "test",
+            }
+        ],
+    )
+
+    class Fail:
+        def translate(self, prompts):
+            raise AssertionError("must resume without translation")
+
+    assert (
+        run_translation(
+            Fail(), [("eng_Latn", "fra_Latn")], tmp_path, dataset=dataset, progress=False
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "config", ["benchmark_sentence_level_micro", "benchmark_sentence_level_mini"]
+)
+def test_bouquet_adapter_rejects_other_config_even_with_identical_pairs(
+    tmp_path, monkeypatch, config
+):
+    pairs = [Pair("source", "reference", "P1")]
+    monkeypatch.setattr("bouquet_eval.data.load_direction", lambda *a, **kw: pairs)
+    run_translation(
+        echo_factory(),
+        [("eng_Latn", "fra_Latn")],
+        tmp_path,
+        dataset=BouquetDataset(),
+        progress=False,
+    )
+    path = tmp_path / "eng_Latn-fra_Latn.jsonl"
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="dataset/split/limit"):
+        run_translation(
+            echo_factory(),
+            [("eng_Latn", "fra_Latn")],
+            tmp_path,
+            dataset=BouquetDataset(config),
+            progress=False,
+        )
+    assert path.read_bytes() == before
+
+
 def test_partitioned_both_directions(root):
     ds = ParquetDataset(root, "devtest", bidirectional=True)
     assert len(ds.list_directions()) == 4
