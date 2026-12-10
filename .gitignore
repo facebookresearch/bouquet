@@ -17,10 +17,15 @@ htmlcov/
 
 # Project-local runs
 runs/
+meta_runs/
+runs_micro/
+runs_mini/
 *.tmp
 
 # env
-.venv/
+.venv*/
 
 # ignoring uv.lock
 uv.lock
+
+scripts/flores_full

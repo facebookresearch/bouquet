@@ -163,7 +163,7 @@ def test_run_translation_rejects_bad_translator_output(tmp_path, monkeypatch):
             return prompts[:-1]  # one short
 
     # Stub load_direction so we don't need the dataset.
-    def fake_load(src, tgt, limit=None):
+    def fake_load(src, tgt, limit=None, config=None):
         from bouquet_eval.data import Pair
 
         return [Pair("a", "A"), Pair("b", "B"), Pair("c", "C")]
@@ -177,6 +177,41 @@ def test_run_translation_rejects_bad_translator_output(tmp_path, monkeypatch):
             out,
             progress=False,
         )
+
+
+@pytest.mark.parametrize("uid", ["P7-S1", "", None])
+def test_run_translation_optional_ids_and_metadata(tmp_path, monkeypatch, uid):
+    from bouquet_eval.data import Pair
+    from bouquet_eval.io import read_jsonl
+    from bouquet_eval.translate import TranslationResult
+
+    def fake_load(src, tgt, limit=None, config=None):
+        return [Pair("First sentence. Second sentence.", "Reference paragraph.", uid)]
+
+    class MetadataTranslator:
+        def translate(self, prompts):
+            assert len(prompts) == 1
+            assert "First sentence. Second sentence." in prompts[0]
+            return [TranslationResult("Translated paragraph.", {"reasoning": "kept"})]
+
+    monkeypatch.setattr("bouquet_eval.data.load_direction", fake_load)
+    assert run_translation(
+        MetadataTranslator(), [("eng_Latn", "fra_Latn")], tmp_path, progress=False
+    ) == [("eng_Latn", "fra_Latn")]
+    row = read_jsonl(tmp_path / "eng_Latn-fra_Latn.jsonl")[0]
+    assert row["mt_text"] == "Translated paragraph."
+    assert row["metadata"] == {"reasoning": "kept"}
+    if uid is None:
+        assert "uniq_id" not in row
+    else:
+        assert row["uniq_id"] == uid
+
+    def fail(prompts):
+        raise AssertionError("complete outputs should be skipped, even without IDs")
+
+    translator = MetadataTranslator()
+    monkeypatch.setattr(translator, "translate", fail)
+    assert run_translation(translator, [("eng_Latn", "fra_Latn")], tmp_path, progress=False) == []
 
 
 # ---------- CLI integration: --translator + manifest ----------

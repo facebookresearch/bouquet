@@ -33,9 +33,15 @@ def _build_prompts(
     n = len(translations)
     if sources is None and references is None:
         raise ValueError("Provide at least one of sources or references.")
+    use_ref = (qe is False) or (qe is None and references is not None)
+    if use_ref and references is None:
+        raise ValueError("Reference-based MetricX needs references.")
+    if not use_ref and sources is None:
+        raise ValueError("QE MetricX needs sources.")
+    # Reference-only (sources=None): MetricX-24 hybrid gets an empty source
+    # segment, the input format Google uses for a missing source.
     src = sources if sources is not None else [""] * n
     ref = references if references is not None else [""] * n
-    use_ref = (qe is False) or (qe is None and references is not None)
     prompts = []
     for s, c, r in zip(src, translations, ref):
         if style23:

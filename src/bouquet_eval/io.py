@@ -79,3 +79,61 @@ def read_jsonl(path: str | os.PathLike) -> list[dict]:
             if line:
                 rows.append(json.loads(line))
     return rows
+
+
+def _atomic_write(path: str | os.PathLike, write) -> None:
+    """Call ``write(tmp_path)``, then atomically move the temp file to ``path``."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
+    os.close(fd)
+    try:
+        write(tmp)
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_parquet(df, path: str | os.PathLike) -> None:
+    """Atomically write a dataframe to ``path`` as parquet."""
+    _atomic_write(path, lambda tmp: df.to_parquet(tmp, index=False))
+
+
+def atomic_write_text(text: str, path: str | os.PathLike) -> None:
+    """Atomically write ``text`` to ``path``."""
+    _atomic_write(path, lambda tmp: Path(tmp).write_text(text))
+
+
+def append_json_history(path: str | os.PathLike, entry: dict, *, validate=None) -> None:
+    """Atomic read/append/write protected from concurrent shard writers (POSIX)."""
+    import fcntl
+
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.with_suffix(p.suffix + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        history = json.loads(p.read_text()) if p.exists() else []
+        if not isinstance(history, list):
+            history = [history]
+        if validate is not None:
+            validate(history)
+        history.append(entry)
+        atomic_write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n", p)
+
+
+def parquet_has_columns(path: str | os.PathLike, required_cols: set[str]) -> bool:
+    """True if ``path`` exists, is a valid parquet, and has every required column."""
+    p = Path(path)
+    if not p.exists() or p.stat().st_size == 0:
+        return False
+    try:
+        import pyarrow.parquet as pq
+
+        cols = set(pq.read_schema(p).names)
+    except Exception:
+        return False
+    return required_cols.issubset(cols)

@@ -259,6 +259,31 @@ def test_aggregate_subcommand(_scoring_workspace):
     summary = pd.read_csv(output_dir / "scores.csv")
     assert set(zip(summary["src_lang"], summary["tgt_lang"], strict=True)) == set(directions)
     assert "chrfpp" in summary.columns
+    assert summary["n"].tolist() == [4, 4, 4]
+
+
+@pytest.mark.parametrize("with_metric", [True, False])
+def test_aggregate_reports_row_counts_per_direction(tmp_path, with_metric):
+    """scores.csv carries ``n`` so downsampled runs can't pass for full ones."""
+    import pandas as pd
+
+    from bouquet_eval.cli import main
+
+    sizes = {"deu_Latn": 3, "fra_Latn": 5}
+    for tgt, n in sizes.items():
+        part = pd.DataFrame({"src_lang": ["eng_Latn"] * n, "tgt_lang": [tgt] * n})
+        if with_metric:
+            part["chrfpp"] = [float(i) for i in range(n)]
+        part.to_parquet(_scored_path(tmp_path, "eng_Latn", tgt), index=False)
+
+    assert main(["aggregate", "--output-dir", str(tmp_path)]) == 0
+    summary = pd.read_csv(tmp_path / "scores.csv")
+    expected_cols = ["src_lang", "tgt_lang", "n"] + (["chrfpp"] if with_metric else [])
+    assert summary.columns.tolist() == expected_cols
+    assert summary["tgt_lang"].tolist() == list(sizes)
+    assert summary["n"].tolist() == list(sizes.values())
+    if with_metric:
+        assert summary["chrfpp"].tolist() == pytest.approx([1.0, 2.0])
 
 
 def test_aggregate_errors_when_no_parquets(tmp_path):
