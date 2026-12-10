@@ -316,9 +316,22 @@ class VllmChatTranslator:
 class OpenAIChatTranslator:
     """Translates via any OpenAI-compatible /v1/chat/completions endpoint.
 
+    Set ``api="responses"`` to call /v1/responses instead. There the system
+    prompt is sent as ``instructions`` and ``max_tokens`` as
+    ``max_output_tokens``. The Responses API has no ``seed`` parameter, so
+    ``seed`` is not sent (pass it via ``extra_body`` if your server accepts it).
+
     ``show_progress`` enables a request-level bar for each ``translate`` call.
     It defaults to false to avoid duplicating the runner's progress display.
+
+    ``max_initial_failures`` sends the first prompts of each batch one at a
+    time until one returns a non-empty translation, and raises if all of them
+    fail, so a misconfigured model or endpoint aborts before the whole batch is
+    submitted at full concurrency. Startup prompts that failed before the first
+    success are resubmitted with the rest of the batch. None disables the check.
     """
+
+    APIS = ("chat_completions", "responses")
 
     def __init__(
         self,
@@ -336,9 +349,19 @@ class OpenAIChatTranslator:
         timeout: float = 120.0,
         extra_body: dict | None = None,
         show_progress: bool = False,
+        api: str = "chat_completions",
+        max_initial_failures: int | None = 3,
     ) -> None:
         from openai import OpenAI  # lazy import
 
+        if api not in self.APIS:
+            raise ValueError(f"Unknown api {api!r}; expected one of {self.APIS}.")
+        if max_initial_failures is not None and (
+            isinstance(max_initial_failures, bool)
+            or not isinstance(max_initial_failures, int)
+            or max_initial_failures < 1
+        ):
+            raise ValueError("max_initial_failures must be a positive integer or None.")
         if api_key is None:
             api_key = os.environ.get(api_key_env, "EMPTY")
         self.client = OpenAI(
@@ -353,8 +376,12 @@ class OpenAIChatTranslator:
         self.concurrency = concurrency
         self.extra_body = extra_body
         self.show_progress = show_progress
+        self.api = api
+        self.max_initial_failures = max_initial_failures
 
     def _one(self, prompt: str) -> str:
+        if self.api == "responses":
+            return self._one_responses(prompt)
         msgs: list[dict] = []
         if self.system_prompt:
             msgs.append({"role": "system", "content": self.system_prompt})
@@ -370,17 +397,62 @@ class OpenAIChatTranslator:
         )
         return (resp.choices[0].message.content or "").strip()
 
+    def _one_responses(self, prompt: str) -> str:
+        kwargs: dict[str, Any] = {}
+        if self.system_prompt:
+            kwargs["instructions"] = self.system_prompt
+        resp = self.client.responses.create(
+            model=self.model,
+            input=prompt,
+            max_output_tokens=self.max_tokens,
+            temperature=self.temperature,
+            top_p=self.top_p,
+            extra_body=self.extra_body,
+            **kwargs,
+        )
+        return (resp.output_text or "").strip()
+
+    def _startup_check(self, prompts: list[str], out: list[str | None], progress: Any) -> list[int]:
+        """Translate the first prompts sequentially until one succeeds.
+
+        Stores the successful translation in ``out`` and returns the indices
+        still to translate (including the failed startup prompts). Raises if
+        every startup request fails or returns an empty translation.
+        """
+        assert self.max_initial_failures is not None
+        errors: list[Exception] = []
+        for i, prompt in enumerate(prompts[: self.max_initial_failures]):
+            try:
+                text = self._one(prompt)
+                if not text:
+                    raise ValueError("OpenAI API returned an empty translation during startup.")
+            except Exception as error:
+                logger.warning("Startup request %d failed: %s: %s", i, type(error).__name__, error)
+                errors.append(error)
+                continue
+            out[i] = text
+            progress.update(1)
+            return [j for j in range(len(prompts)) if j != i]
+        first_error = errors[0]
+        raise RuntimeError(
+            f"OpenAI API startup failed for model {self.model!r}: all {len(errors)} initial "
+            f"requests failed. Aborting batch of {len(prompts)} prompts before full concurrency. "
+            f"First failure: {type(first_error).__name__}: {first_error}. Check the model and "
+            "request settings; set max_initial_failures=None to disable the startup check."
+        ) from first_error
+
     def translate(self, prompts: list[str]) -> list[str]:
         if not prompts:
             return []
         from tqdm.auto import tqdm
 
         out: list[str | None] = [None] * len(prompts)
-        with ThreadPoolExecutor(max_workers=max(1, self.concurrency)) as pool:
-            futures = {pool.submit(self._one, p): i for i, p in enumerate(prompts)}
-            with tqdm(
-                total=len(prompts), desc="requests", disable=not self.show_progress
-            ) as progress:
+        with tqdm(total=len(prompts), desc="requests", disable=not self.show_progress) as progress:
+            pending = list(range(len(prompts)))
+            if self.max_initial_failures is not None:
+                pending = self._startup_check(prompts, out, progress)
+            with ThreadPoolExecutor(max_workers=max(1, self.concurrency)) as pool:
+                futures = {pool.submit(self._one, prompts[i]): i for i in pending}
                 for fut in as_completed(futures):
                     try:
                         out[futures[fut]] = fut.result()

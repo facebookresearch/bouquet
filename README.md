@@ -88,6 +88,16 @@ The `requests` bar advances once per completed request, not per retry or token.
 It is disabled by default. With a custom translator, pass endpoint and sampling
 settings inside `--translator-kwargs`; built-in backend flags are not forwarded.
 
+To use the `/v1/responses` endpoint instead of `/v1/chat/completions`, add
+`"api":"responses"` to `--translator-kwargs`. The system prompt goes in as
+`instructions`, and `seed` is not sent because the Responses API doesn't accept it.
+
+Before submitting a batch at full concurrency, the translator sends its first
+prompts one at a time until one returns a non-empty translation. If the first
+`max_initial_failures` (default 3) all fail, it raises instead of sending the
+whole batch to a misconfigured model or endpoint. Set
+`"max_initial_failures":null` to disable this check.
+
 ### Translate whole paragraphs
 
 Add `--level=paragraph` to `translate` or `run` to use the
@@ -151,6 +161,38 @@ bouquet-eval score --output-dir runs/llama-3.1-8b/
 ```
 
 This writes per-direction mean scores and full per-unit scored rows in your output directory.
+
+#### Optional GEMBA-ESA judge
+
+Add GEMBA-ESA to an existing run without recomputing its other metrics:
+
+```bash
+bouquet-eval score --output-dir runs/llama-3.1-8b/ \
+    --metrics gemba-esa --gemba-esa-base-url http://localhost:8000/v1 \
+    --gemba-esa-model google/gemma-4-31B-it
+```
+
+The URL must serve OpenAI-compatible Chat Completions. The API key comes from
+`OPENAI_API_KEY` (override the variable name with `--gemba-esa-api-key-env`);
+if unset, the client sends `EMPTY` for local servers without authentication.
+The judge makes two requests per row: it annotates major/minor errors, then
+uses those annotations to assign a 0–100 score (higher is better). Parquets
+retain both raw responses, parsed annotations, and the diagnostic conversion
+score. Both scores appear in `scores.csv`; missing judge scores are excluded
+from the mean, not treated as zero.
+
+GEMBA-ESA includes available references by default. Rows without a usable
+reference are scored reference-free. Pass `--no-gemba-esa-use-ref` to omit
+references for every row. Requests are greedy by default (8192 tokens for
+annotations, 64 for scoring). On a vLLM-compatible endpoint that needs
+explicit thinking control, pass `--gemba-esa-vllm-chat-template` to disable
+thinking in both stages, or `--gemba-esa-thinking` to enable it only for
+annotations. Use `--gemba-esa-max-tokens` to adjust the annotation budget
+and `--gemba-esa-concurrency` to limit simultaneous requests per worker.
+
+The same options work with `run` and can be combined with other `--metrics`.
+Completed directions resume by the presence of score columns; use a separate
+output directory (with the same input JSONLs) for a different judge setup.
 
 ### Run translate + score in one go
 
@@ -245,9 +287,13 @@ runs/<your-model>/
 └── scored_rows.parquet                     # produced by `aggregate`: concatenated per-row
 ```
 
+`scores.csv` has one row per direction: `src_lang`, `tgt_lang`, `n` (the number of
+aggregated rows), and the mean of each metric. Check `n` to tell full-dataset runs
+from downsampled or `--limit` runs.
+
 Each translation JSONL row contains: `src_lang`, `tgt_lang`, `src_text`, `ref_text`, `mt_text`, plus `uniq_id` when the dataset provides a non-null ID. IDs are preserved in per-direction and aggregated scored outputs. Older translations without `uniq_id` remain valid for scoring, aggregation, and resume.
 
-Each per-direction scored Parquet produced by `score` carries those columns plus whichever of `chrfpp`, `metricx`, `glotlid_score`, `glotlid_pred` were requested. `aggregate` concatenates all scored rows and emits per-direction means. The `score` command auto-runs `aggregate` for you when `--shard` is absent.
+Each per-direction scored Parquet produced by `score` carries those columns plus the metric outputs. For example, ChrF++ adds `chrfpp`, and GEMBA-ESA adds `score_gemba_esa`, `score_gemba_esa_conversion`, and its annotations. `aggregate` concatenates all scored rows and emits per-direction means. The `score` command auto-runs `aggregate` for you when `--shard` is absent.
 
 ---
 

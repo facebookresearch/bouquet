@@ -38,8 +38,14 @@ import argparse
 import json
 import logging
 import sys
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
+
+from bouquet_eval.metrics.gemba_esa import DEFAULT_MODEL as DEFAULT_GEMBA_ESA_MODEL
+from bouquet_eval.metrics.gemba_esa import OUTPUT_COLUMNS as GEMBA_ESA_COLUMNS
+from bouquet_eval.metrics.gemba_esa import SCORE_COLUMNS as GEMBA_ESA_SCORE_COLUMNS
+from bouquet_eval.metrics.gemba_esa import GembaESAConfig, GembaESAScorer
 
 logger = logging.getLogger("bouquet_eval")
 
@@ -226,11 +232,30 @@ def _add_score_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--metrics",
         default="chrf,metricx,glotlid",
-        help="Comma-separated subset of {chrf,metricx,glotlid}.",
+        help="Comma-separated subset of {chrf,metricx,glotlid,gemba-esa}.",
     )
     p.add_argument("--metricx-model", default="google/metricx-24-hybrid-xl-v2p6")
     p.add_argument("--metricx-device", default="cuda")
     p.add_argument("--metricx-qe", action="store_true", help="Use QE mode (no references).")
+    p.add_argument("--gemba-esa-base-url", help="OpenAI-compatible judge base URL (e.g. .../v1).")
+    p.add_argument("--gemba-esa-model", default=DEFAULT_GEMBA_ESA_MODEL)
+    p.add_argument("--gemba-esa-api-key-env", default="OPENAI_API_KEY")
+    p.add_argument("--gemba-esa-concurrency", type=int, default=16)
+    p.add_argument("--gemba-esa-max-tokens", type=int, default=8192, help="Stage 1 token budget.")
+    p.add_argument(
+        "--gemba-esa-use-ref",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include available references (default: enabled).",
+    )
+    p.add_argument(
+        "--gemba-esa-thinking", action="store_true", help="Enable thinking in stage 1 (vLLM)."
+    )
+    p.add_argument(
+        "--gemba-esa-vllm-chat-template",
+        action="store_true",
+        help="Explicitly send enable_thinking to the judge's vLLM chat template.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -567,7 +592,7 @@ def _write_manifest(
     Shared fields (in every entry): ``phase``, ``bouquet_eval_version``,
     ``argv``, ``shard``, ``num_directions``.
     Translate-only fields: backend/model/translator + sampling + prompt + dataset.
-    Score-only fields: ``metrics`` list + metricx_{model,device,qe}.
+    Score-only fields: metrics, MetricX options, and GEMBA-ESA config when selected.
     """
     if phase not in ("translate", "score", "meta-score", "metaevaluate"):
         raise ValueError(f"Unknown manifest phase {phase!r}.")
@@ -654,6 +679,8 @@ def _write_manifest(
                 "metricx_qe": bool(getattr(args, "metricx_qe", False)) if uses_metricx else None,
             }
         )
+        if gemba_config := getattr(args, "_gemba_esa_config", None):
+            entry["gemba_esa"] = asdict(gemba_config)
 
     if phase == "translate" and getattr(args, "_dataset_adapter", None) is not None:
         entry["dataset"] = args._dataset_adapter.metadata() | {
@@ -773,7 +800,53 @@ _METRIC_COLS: dict[str, tuple[str, ...]] = {
     "chrf": ("chrfpp",),
     "glotlid": ("glotlid_score", "glotlid_pred"),
     "metricx": ("metricx",),
+    "gemba-esa": GEMBA_ESA_COLUMNS,
 }
+
+
+def _configure_gemba_esa(args) -> GembaESAConfig | None:
+    if "gemba-esa" not in {m.strip() for m in args.metrics.split(",")}:
+        return None
+    if not args.gemba_esa_base_url:
+        raise SystemExit("--metrics gemba-esa requires --gemba-esa-base-url.")
+    try:
+        return GembaESAConfig(
+            base_url=args.gemba_esa_base_url,
+            model=args.gemba_esa_model,
+            api_key_env=args.gemba_esa_api_key_env,
+            concurrency=args.gemba_esa_concurrency,
+            max_tokens=args.gemba_esa_max_tokens,
+            use_ref=args.gemba_esa_use_ref,
+            thinking=args.gemba_esa_thinking,
+            vllm_chat_template=args.gemba_esa_vllm_chat_template,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def _restore_metric_columns(rows, previous, path: Path) -> None:
+    """Carry forward existing metrics that this invocation did not recompute."""
+    import pandas as pd
+
+    columns = [
+        c for metric_cols in _METRIC_COLS.values() for c in metric_cols
+        if c in previous and c not in rows
+    ]
+    if not columns:
+        return
+    identity = ["src_lang", "tgt_lang", "src_text", "mt_text", "ref_text", "uniq_id"]
+    try:
+        pd.testing.assert_frame_equal(
+            rows.reindex(columns=identity),
+            previous.reindex(columns=identity),
+            check_dtype=False,
+            check_exact=True,
+        )
+    except AssertionError as exc:
+        raise SystemExit(
+            f"Cannot reuse scores from {path}: input rows changed. Use a separate output directory."
+        ) from exc
+    rows[columns] = previous[columns]
 
 
 def _scored_path(output_dir: Path, src: str, tgt: str) -> Path:
@@ -796,6 +869,7 @@ def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
     bad = metrics - valid
     if bad:
         raise SystemExit(f"Unknown metrics: {sorted(bad)}; valid={sorted(valid)}.")
+    args._gemba_esa_config = _configure_gemba_esa(args)
 
     if directions is None:
         directions = _resolve_directions_for_score(args, output_dir)
@@ -877,12 +951,22 @@ def _do_score(args, directions: list[tuple[str, str]] | None = None) -> None:
             progress_bar=True,
         )
 
-    # Atomic split-write: one parquet per direction. Drop the synthetic
-    # __direction column from the persisted output.
+    # The remote judge checkpoints each direction as it completes. Preserve
+    # existing scores when adding a metric to a previously scored directory.
+    gemba = GembaESAScorer(args._gemba_esa_config) if args._gemba_esa_config else None
     for direction, sub in df.groupby("__direction", sort=False):
         s, t = direction.split("-", 1)
         out_path = _scored_path(output_dir, s, t)
-        atomic_write_parquet(sub.drop(columns="__direction"), out_path)
+        sub = sub.drop(columns="__direction").reset_index(drop=True)
+        if parquet_has_columns(out_path, set()):
+            _restore_metric_columns(sub, pd.read_parquet(out_path), out_path)
+        if gemba is not None and not set(GEMBA_ESA_COLUMNS).issubset(sub.columns):
+            judged = pd.DataFrame.from_records(
+                gemba.score(sub.to_dict(orient="records"), progress_bar=True, total=len(sub)),
+                columns=GEMBA_ESA_COLUMNS,
+            ).astype(dict.fromkeys(GEMBA_ESA_SCORE_COLUMNS, "float64"))
+            sub[list(GEMBA_ESA_COLUMNS)] = judged
+        atomic_write_parquet(sub, out_path)
         logger.info("[scored] %s-%s -> %s (%d rows)", s, t, out_path, len(sub))
 
     _maybe_auto_aggregate(args, output_dir)
@@ -924,13 +1008,17 @@ def _do_aggregate_from_dir(output_dir: Path) -> None:
         df["glotlid_x_metricx"] = df["glotlid_score"] * (1.0 - np.sqrt(mx / 25.0))
 
     metric_cols = [
-        c for c in ("chrfpp", "metricx", "glotlid_score", "glotlid_x_metricx") if c in df.columns
+        c
+        for c in ("chrfpp", "metricx", "glotlid_score", "glotlid_x_metricx", *GEMBA_ESA_SCORE_COLUMNS)
+        if c in df.columns
     ]
-    summary = (
-        df.groupby(["src_lang", "tgt_lang"])[metric_cols].mean().reset_index()
-        if metric_cols
-        else df.groupby(["src_lang", "tgt_lang"]).size().rename("n").reset_index()
-    )
+    # ``n`` (rows per direction) distinguishes full-dataset runs from
+    # downsampled / --limit runs whose means are otherwise indistinguishable.
+    grouped = df.groupby(["src_lang", "tgt_lang"])
+    summary = grouped.size().rename("n").to_frame()
+    if metric_cols:
+        summary = summary.join(grouped[metric_cols].mean())
+    summary = summary.reset_index()
     out_csv = output_dir / "scores.csv"
     summary.to_csv(out_csv, index=False)
     logger.info("Wrote per-direction scores to %s", out_csv)
@@ -1057,6 +1145,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "aggregate":
         _do_aggregate(args)
     elif args.cmd == "run":
+        _configure_gemba_esa(args)  # Fail on a missing/invalid judge config before translation.
         directions = _do_translate(args)
         _do_score(args, directions=directions)
     elif args.cmd == "meta-score":
