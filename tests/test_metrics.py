@@ -26,6 +26,25 @@ def test_glotlid_normalize_lang_code():
     assert _normalize_lang_code("") == ""
 
 
+class StubGlotLID:
+    def __init__(self, label: str, confidence: float):
+        self.labels = [f"__label__{label}"]
+        self.confidence = confidence
+
+    def predict(self, texts, k=1):
+        return [self.labels] * len(texts), [[self.confidence]] * len(texts)
+
+
+@pytest.mark.parametrize("code", ["por_Latn", "por_Latn_braz1246", "por-Latn-braz1246"])
+def test_glotlid_scores_portuguese_codes_as_por_latn(code):
+    from bouquet_eval.metrics.glotlid import score_glotlid
+
+    scores, preds = score_glotlid(StubGlotLID("por_Latn", 0.99), ["Ela está bebendo água."], [code])
+
+    assert scores == [0.99]
+    assert preds == ["por_Latn"]
+
+
 @pytest.mark.slow
 def test_glotlid_smoke():
     """Downloads the GlotLID model; only run when explicitly enabled."""
