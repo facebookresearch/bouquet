@@ -30,7 +30,6 @@ GLOTLID_REMAP = {
     "pes_Arab": "fas_Arab",
     "prs_Arab": "fas_Arab",
     "dgo_Deva": "doi_Deva",
-    # Here we map a dialect to its language (title-cased, as the lookup follows normalization)
     "por_Latn_Braz1246": "por_Latn",
     # Here we merge two scripts into one
     "cmn_Hans": "cmn_Hani",
