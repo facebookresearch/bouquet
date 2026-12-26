@@ -30,6 +30,7 @@ GLOTLID_REMAP = {
     "pes_Arab": "fas_Arab",
     "prs_Arab": "fas_Arab",
     "dgo_Deva": "doi_Deva",
+    "por_Latn_Braz1246": "por_Latn",
     # Here we merge two scripts into one
     "cmn_Hans": "cmn_Hani",
     "cmn_Hant": "cmn_Hani",
