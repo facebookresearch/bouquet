@@ -24,7 +24,8 @@ def direction_path(output_dir: str | os.PathLike, src_lang: str, tgt_lang: str) 
 
 def is_complete(path: str | os.PathLike, expected_rows: int | None = None) -> bool:
     """Cheap structural check: file exists, is non-empty, and its first and
-    last non-empty lines parse as JSON. The middle is **not** parsed.
+    last non-empty lines parse as JSON. The middle is **not** parsed, but the
+    whole file is decoded as UTF-8, so undecodable bytes make it incomplete.
     If ``expected_rows`` is given, the (cheap) non-empty-line count must match.
     """
     p = Path(path)
@@ -46,7 +47,7 @@ def is_complete(path: str | os.PathLike, expected_rows: int | None = None) -> bo
         json.loads(first_line)
         if last_line is not first_line:
             json.loads(last_line)  # type: ignore[arg-type]
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
     if expected_rows is not None and n != expected_rows:
         return False
