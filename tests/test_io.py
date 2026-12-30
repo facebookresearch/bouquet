@@ -75,6 +75,17 @@ def test_is_complete_validates_only_first_and_last(tmp_path):
     assert is_complete(p, expected_rows=3)
 
 
+def test_is_complete_invalid_utf8(tmp_path):
+    """Undecodable bytes mean incomplete, like bad JSON, rather than an error."""
+    p = tmp_path / "bad_utf8.jsonl"
+    # Last row cut inside a multibyte character.
+    p.write_bytes('{"t": "ok"}\n{"t": "日本語"}\n'.encode()[:-4])
+    assert not is_complete(p)
+    # An invalid byte in a middle row: the middle is not parsed, but it is decoded.
+    p.write_bytes(b'{"t": 1}\n{"t": "\xff"}\n{"t": 3}\n')
+    assert not is_complete(p)
+
+
 def test_is_complete_catches_bad_last_line(tmp_path):
     p = tmp_path / "trailing_garbage.jsonl"
     p.write_text('{"ok": 1}\nnot json\n')
